@@ -12,9 +12,28 @@
 ## 文档
 - 完整架构设计、4070 Ti 本地显存评估、API 成本精算与分阶段路线图见：[DESIGN_PLAN.md](./DESIGN_PLAN.md)
 
+## 快速开始（Milestone 1 底座自检）
+
+```powershell
+# 1. 复制环境变量模板并填入你的火山方舟或 OpenCode API Key（.env 已被 .gitignore 忽略）
+Copy-Item .env.example .env
+
+# 2. 检查环境、权限、原神窗口与后端配置
+.\.venv\Scripts\python.exe -m src.main check-env
+
+# 3. 测试截屏（未开原神可加 --fullscreen；输出 0~1000 网格校准图与小地图裁切至 logs/）
+.\.venv\Scripts\python.exe -m src.main test-capture --fullscreen
+
+# 4. 测试硬件扫描码键鼠驱动与 F12 急停（先演练 --dry-run，实机操作原神请用管理员 PowerShell）
+.\.venv\Scripts\python.exe -m src.main test-input --dry-run
+
+# 5. 测试大模型视觉理解、Tool Calling 与费用估算（--backend 可切 volcengine / opencode / ollama）
+.\.venv\Scripts\python.exe -m src.main test-brain --backend volcengine --fullscreen
+```
+
 ## 状态
 - [x] **v0.1**：完成技术方案 v2.0 与仓库初始化
-- [ ] **Milestone 1**：`dxcam` 截屏 + 管理员 `SendInput` 硬件扫描码驱动 + `F12` 急停 + VLM 连通验证
+- [x] **Milestone 1**：`dxcam` 截屏 + 管理员 `SendInput` 硬件扫描码驱动 + `F12` 急停 + 统一 VLM 接入层与 CLI 自检
 - [ ] **Milestone 2**：P0-1 秘境自动刷材料闭环
 - [ ] **Milestone 3**：P0-2 大世界讨伐追踪 + 特产路线录制与 AI 护航回放
 - [ ] **Milestone 4**：本地 4070 Ti 对比实测 + 置顶透明 HUD 悬浮窗

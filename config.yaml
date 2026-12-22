@@ -1,0 +1,70 @@
+# genshin-kidou 主配置文件
+# 修改 active_backend 即可在 火山方舟 / OpenCode / 本地 Ollama 间一键切换
+
+active_backend: "volcengine"  # 可选: volcengine | opencode | ollama
+
+backends:
+  volcengine:
+    # 火山方舟（推荐主力：国内直连低延迟、不抢 4070 Ti 显存、玩 1 小时约 ¥0.5~0.8）
+    base_url: "https://ark.cn-beijing.volces.com/api/v3"
+    api_key_env: "VOLCENGINE_API_KEY"
+    # 请填入你在火山方舟控制台开通的模型 ID 或推理接入点 ID（ep-xxxx）
+    # 推荐：doubao-1-5-vision-lite-250315 / doubao-seed-2-0-lite / doubao-1-5-ui-tars-250328
+    model: "doubao-1-5-vision-lite-250315"
+    timeout_sec: 30
+    max_tokens: 512
+    temperature: 0.1
+    price_per_1m_input_cny: 1.0
+    price_per_1m_output_cny: 4.0
+
+  opencode:
+    # OpenCode Console / Zen（OpenAI 兼容网关，适合做备用或切强模型兜底）
+    base_url: "https://opencode.ai/zen/v1"
+    api_key_env: "OPENCODE_API_KEY"
+    # 请填入你在 OpenCode 可用的视觉多模态模型 ID
+    model: "deepseek-v4.1-flash"
+    timeout_sec: 40
+    max_tokens: 512
+    temperature: 0.1
+    price_per_1m_input_cny: 0.85
+    price_per_1m_output_cny: 3.45
+
+  ollama:
+    # 本地 RTX 4070 Ti (12GB) 部署：安装 Ollama 后执行 `ollama run qwen3-vl:4b`
+    # 注意：本地跑模型时建议将原神调至 1280x720 中低画质并锁 30fps，避免爆显存
+    base_url: "http://127.0.0.1:11434/v1"
+    api_key_env: "OLLAMA_API_KEY"
+    default_api_key: "ollama"
+    model: "qwen3-vl:4b"
+    timeout_sec: 60
+    max_tokens: 512
+    temperature: 0.1
+    price_per_1m_input_cny: 0.0
+    price_per_1m_output_cny: 0.0
+
+game:
+  # 原神国服 / 国际服窗口标题匹配关键字
+  window_titles:
+    - "原神"
+    - "Genshin Impact"
+  # 建议游戏设置为 1280x720 窗口化；截屏后统一缩放到该尺寸喂给大模型
+  target_width: 1280
+  target_height: 720
+  jpeg_quality: 82
+  # 16:9 原神界面左上角圆形小地图归一化裁切区 [x1, y1, x2, y2] (范围 0.0~1.0)
+  minimap_roi: [0.025, 0.020, 0.155, 0.250]
+
+control:
+  # 全局急停热键（按下立即松开全部按键并终止程序）
+  emergency_stop_key: "f12"
+  # 3D 视角灵敏度换算系数（每转动 1 度对应的相对鼠标像素位移，可按游戏内灵敏度微调）
+  mouse_sensitivity_scale: 8.5
+  # 2D UI 点击的随机微小偏移像素（模拟人类点击）
+  click_jitter_px: 3
+  # 动作间随机间隔毫秒区间
+  action_delay_ms_min: 35
+  action_delay_ms_max: 85
+
+paths:
+  logs_dir: "logs"
+  routes_dir: "routes"

@@ -1,0 +1,172 @@
+"""Configuration loading utilities for genshin-kidou."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+from dotenv import load_dotenv
+
+
+@dataclass
+class BackendConfig:
+    name: str
+    base_url: str
+    model: str
+    api_key_env: str
+    default_api_key: str = ""
+    timeout_sec: int = 30
+    max_tokens: int = 512
+    temperature: float = 0.1
+    price_per_1m_input_cny: float = 0.0
+    price_per_1m_output_cny: float = 0.0
+
+    def resolve_api_key(self) -> str:
+        val = os.getenv(self.api_key_env, "").strip()
+        if val:
+            return val
+        return self.default_api_key
+
+    def resolve_model(self) -> str:
+        override = os.getenv("KIDOU_MODEL_OVERRIDE", "").strip()
+        return override if override else self.model
+
+
+@dataclass
+class GameConfig:
+    window_titles: list[str] = field(default_factory=lambda: ["原神", "Genshin Impact"])
+    target_width: int = 1280
+    target_height: int = 720
+    jpeg_quality: int = 82
+    minimap_roi: tuple[float, float, float, float] = (0.025, 0.020, 0.155, 0.250)
+
+
+@dataclass
+class ControlConfig:
+    emergency_stop_key: str = "f12"
+    mouse_sensitivity_scale: float = 8.5
+    click_jitter_px: int = 3
+    action_delay_ms_min: int = 35
+    action_delay_ms_max: int = 85
+
+
+@dataclass
+class PathsConfig:
+    logs_dir: str = "logs"
+    routes_dir: str = "routes"
+
+
+@dataclass
+class AppConfig:
+    active_backend: str
+    backends: dict[str, BackendConfig]
+    game: GameConfig
+    control: ControlConfig
+    paths: PathsConfig
+    project_root: Path
+
+    def get_backend(self, name: str | None = None) -> BackendConfig:
+        target = name or self.active_backend
+        if target not in self.backends:
+            available = ", ".join(sorted(self.backends.keys()))
+            raise KeyError(f"Unknown backend '{target}'. Available: {available}")
+        return self.backends[target]
+
+    @property
+    def logs_path(self) -> Path:
+        p = self.project_root / self.paths.logs_dir
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    @property
+    def routes_path(self) -> Path:
+        p = self.project_root / self.paths.routes_dir
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+
+def _parse_backend(name: str, raw: dict[str, Any]) -> BackendConfig:
+    return BackendConfig(
+        name=name,
+        base_url=str(raw["base_url"]),
+        model=str(raw["model"]),
+        api_key_env=str(raw.get("api_key_env", "")),
+        default_api_key=str(raw.get("default_api_key", "")),
+        timeout_sec=int(raw.get("timeout_sec", 30)),
+        max_tokens=int(raw.get("max_tokens", 512)),
+        temperature=float(raw.get("temperature", 0.1)),
+        price_per_1m_input_cny=float(raw.get("price_per_1m_input_cny", 0.0)),
+        price_per_1m_output_cny=float(raw.get("price_per_1m_output_cny", 0.0)),
+    )
+
+
+def load_config(config_path: str | Path | None = None) -> AppConfig:
+    """Load config.yaml (with optional config.local.yaml override) and .env."""
+    root = Path.cwd() if config_path is None else Path(config_path).resolve().parent
+    cfg_file = Path(config_path) if config_path is not None else root / "config.yaml"
+
+    load_dotenv(root / ".env", override=False)
+
+    if not cfg_file.exists():
+        raise FileNotFoundError(f"Configuration file not found: {cfg_file}")
+
+    with cfg_file.open("r", encoding="utf-8") as f:
+        data: dict[str, Any] = yaml.safe_load(f) or {}
+
+    local_cfg = root / "config.local.yaml"
+    if local_cfg.exists():
+        with local_cfg.open("r", encoding="utf-8") as f:
+            local_data = yaml.safe_load(f) or {}
+        _deep_merge(data, local_data)
+
+    raw_backends = data.get("backends", {})
+    backends = {name: _parse_backend(name, cfg) for name, cfg in raw_backends.items()}
+
+    raw_game = data.get("game", {})
+    roi = raw_game.get("minimap_roi", [0.025, 0.020, 0.155, 0.250])
+    game = GameConfig(
+        window_titles=list(raw_game.get("window_titles", ["原神", "Genshin Impact"])),
+        target_width=int(raw_game.get("target_width", 1280)),
+        target_height=int(raw_game.get("target_height", 720)),
+        jpeg_quality=int(raw_game.get("jpeg_quality", 82)),
+        minimap_roi=(float(roi[0]), float(roi[1]), float(roi[2]), float(roi[3])),
+    )
+
+    raw_ctrl = data.get("control", {})
+    control = ControlConfig(
+        emergency_stop_key=str(raw_ctrl.get("emergency_stop_key", "f12")).lower(),
+        mouse_sensitivity_scale=float(raw_ctrl.get("mouse_sensitivity_scale", 8.5)),
+        click_jitter_px=int(raw_ctrl.get("click_jitter_px", 3)),
+        action_delay_ms_min=int(raw_ctrl.get("action_delay_ms_min", 35)),
+        action_delay_ms_max=int(raw_ctrl.get("action_delay_ms_max", 85)),
+    )
+
+    raw_paths = data.get("paths", {})
+    paths = PathsConfig(
+        logs_dir=str(raw_paths.get("logs_dir", "logs")),
+        routes_dir=str(raw_paths.get("routes_dir", "routes")),
+    )
+
+    active_backend = os.getenv("KIDOU_BACKEND", "").strip() or str(
+        data.get("active_backend", "volcengine")
+    )
+
+    return AppConfig(
+        active_backend=active_backend,
+        backends=backends,
+        game=game,
+        control=control,
+        paths=paths,
+        project_root=root,
+    )
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> None:
+    for key, val in override.items():
+        if key in base and isinstance(base[key], dict) and isinstance(val, dict):
+            _deep_merge(base[key], val)
+        else:
+            base[key] = val

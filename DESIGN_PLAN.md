@@ -228,10 +228,11 @@ f:\codex cli\genshin\
 
 > **⏸️ 阶段门禁规则**：每完成一个 Milestone 后**立即暂停**——更新下方进度勾选、提交并推送到 GitHub、给出简短交接清单，方便用户执行 `/compact` 后无缝开启下一阶段。
 
-### Milestone 1：底层底座与模型连通验证（100% 必做地基）
-- [ ] 初始化项目结构、`config.yaml`、`.env.example`。
-- [ ] 完成 `dxcam` 截屏 + 小地图区域裁切测试 + 管理员 `SendInput` 键鼠驱动 + `F12` 急停。
-- [ ] 跑通统一 VLM 客户端（火山方舟 / OpenCode / 本地 Ollama 任选其一率先打通）。
+### Milestone 1：底层底座与模型连通验证（100% 必做地基）✅ 已完成（2026-12-22）
+- [x] 初始化项目结构、`config.yaml`、`.env.example`、`pyproject.toml` 与 `.venv`（Python 3.11 + 全部依赖）。
+- [x] 完成 `dxcam` 截屏（4K DPI 感知 + MSS 兜底 + `1280x720` 缩放 + `0~1000` 网格图 + 小地图裁切）+ 管理员 `SendInput` 硬件扫描码键鼠驱动 + `F12` 全局急停与按键全释放。
+- [x] 完成统一 OpenAI 兼容 VLM 客户端（火山方舟 / OpenCode / 本地 Ollama 一键切换 + Token/费用统计 + JSON 回退解析）与 CLI 自检命令（`check-env` / `test-capture` / `test-input` / `test-brain`），单元测试 `7 passed`。
+  - *注：待用户填入 `.env` Key 并打开原神窗口后，可一键执行 `test-input` 与 `test-brain` 完成实机端到端校验。*
 
 ### Milestone 2：P0-1 清理体力（秘境自动刷材料闭环）
 - [ ] 编写贴合你 4 人队的本地战斗小脑配置。
