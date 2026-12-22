@@ -68,3 +68,16 @@ control:
 paths:
   logs_dir: "logs"
   routes_dir: "routes"
+
+combat:
+  profiles_dir: "src/combat/profiles"
+  default_profile: "default"
+  default_duration_sec: 12.0
+
+domain_farm:
+  target_runs: 4
+  resin_preference: "condensed_first"  # condensed_first | original_only | condensed_only
+  max_steps_per_run: 25
+  max_total_steps: 120
+  max_cost_cny: 2.0
+  save_debug_frames: true

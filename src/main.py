@@ -19,7 +19,8 @@ from src.capture.screen import (
     draw_coord_grid,
     get_primary_monitor_rect,
 )
-from src.config import AppConfig, load_config
+from src.combat import CombatRunner, list_combat_profiles
+from src.config import AppConfig, DomainFarmConfig, load_config
 from src.control import (
     ActionPrimitives,
     EmergencyStopTriggered,
@@ -27,6 +28,7 @@ from src.control import (
     WinInputDriver,
     is_admin,
 )
+from src.tasks import DomainFarmTask
 
 console = Console()
 
@@ -198,6 +200,164 @@ def cmd_test_brain(
     return 0
 
 
+def cmd_list_profiles(cfg: AppConfig) -> int:
+    profiles = list_combat_profiles(cfg.combat_profiles_path)
+    table = Table(title=f"本地战斗小脑配队列表 ({cfg.combat_profiles_path})")
+    table.add_column("名称", style="cyan")
+    table.add_column("配队槽位")
+    table.add_column("步骤数", justify="right")
+    table.add_column("说明")
+
+    for p in profiles:
+        slots_str = " | ".join(f"{k}:{v}" for k, v in p.slots.items())
+        table.add_row(p.name, slots_str or "-", str(len(p.rotation)), p.description)
+    console.print(table)
+    return 0
+
+
+def cmd_test_combat(
+    cfg: AppConfig,
+    profile_name: str | None,
+    duration_sec: float,
+    dry_run: bool,
+    skip_admin_check: bool,
+) -> int:
+    if not dry_run and not skip_admin_check and not is_admin():
+        console.print(
+            "[red]错误：当前终端没有管理员权限，向原神发按键会被系统拦截。[/red]\n"
+            "请以管理员身份运行 PowerShell，或追加 `--dry-run` 做安全演练。"
+        )
+        return 1
+
+    target_profile = profile_name or cfg.combat.default_profile
+    safety = SafetyGuard(stop_key=cfg.control.emergency_stop_key)
+    driver = WinInputDriver(safety=safety, dry_run=dry_run)
+    capturer = ScreenCapturer(cfg.game)
+    primitives = ActionPrimitives(
+        driver=driver,
+        control_config=cfg.control,
+        window_rect_provider=lambda: capturer.find_window() or get_primary_monitor_rect(),
+    )
+    runner = CombatRunner(
+        driver=driver,
+        primitives=primitives,
+        profiles_dir=cfg.combat_profiles_path,
+    )
+
+    safety.start_hotkey_listener()
+    stop_label = cfg.control.emergency_stop_key.upper()
+    mode_label = "DRY-RUN 安全演练" if dry_run else "实机键鼠输出"
+    console.print(
+        f"[bold cyan]战斗小脑测试 ({mode_label})[/bold cyan] | "
+        f"profile={target_profile} | duration={duration_sec:.1f}s —— 随时按 [{stop_label}] 急停！"
+    )
+
+    try:
+        for sec in (3, 2, 1):
+            console.print(f"  {sec} 秒后开始...")
+            safety.sleep(1.0 if not dry_run else 0.05)
+
+        res = runner.run_loop(target_profile, duration_sec=duration_sec)
+        console.print(
+            f"[bold green]战斗小脑运行完成[/bold green]: "
+            f"profile={res.profile_name} | elapsed={res.elapsed_sec:.2f}s | "
+            f"cycles={res.cycles_completed} | steps={res.steps_executed}"
+        )
+        return 0
+    except EmergencyStopTriggered as exc:
+        console.print(f"[bold yellow]已触发急停，所有按键已安全释放：{exc}[/bold yellow]")
+        return 0
+    finally:
+        driver.release_all()
+        safety.stop_hotkey_listener()
+
+
+def cmd_domain_farm(
+    cfg: AppConfig,
+    runs: int | None,
+    profile_name: str | None,
+    resin: str | None,
+    backend_name: str | None,
+    max_cost: float | None,
+    dry_run: bool,
+    fullscreen: bool,
+    skip_admin_check: bool,
+) -> int:
+    if not dry_run and not skip_admin_check and not is_admin():
+        console.print(
+            "[red]错误：当前终端没有管理员权限，向原神发按键会被系统拦截。[/red]\n"
+            "请以管理员身份运行 PowerShell，或追加 `--dry-run` 做安全演练。"
+        )
+        return 1
+
+    backend = cfg.get_backend(backend_name)
+    farm_cfg = DomainFarmConfig(
+        target_runs=runs if runs is not None else cfg.domain_farm.target_runs,
+        resin_preference=resin or cfg.domain_farm.resin_preference,
+        max_steps_per_run=cfg.domain_farm.max_steps_per_run,
+        max_total_steps=cfg.domain_farm.max_total_steps,
+        max_cost_cny=max_cost if max_cost is not None else cfg.domain_farm.max_cost_cny,
+        save_debug_frames=cfg.domain_farm.save_debug_frames,
+    )
+    target_profile = profile_name or cfg.combat.default_profile
+
+    brain_client = VLMBrainClient(backend)
+    safety = SafetyGuard(stop_key=cfg.control.emergency_stop_key)
+    driver = WinInputDriver(safety=safety, dry_run=dry_run)
+    capturer = ScreenCapturer(cfg.game)
+    primitives = ActionPrimitives(
+        driver=driver,
+        control_config=cfg.control,
+        window_rect_provider=lambda: capturer.find_window() or get_primary_monitor_rect(),
+    )
+    combat_runner = CombatRunner(
+        driver=driver,
+        primitives=primitives,
+        profiles_dir=cfg.combat_profiles_path,
+    )
+    task = DomainFarmTask(
+        app_config=cfg,
+        farm_config=farm_cfg,
+        capturer=capturer,
+        primitives=primitives,
+        combat_runner=combat_runner,
+        brain_client=brain_client,
+        combat_profile=target_profile,
+        fallback_fullscreen=fullscreen,
+        on_event=lambda msg: console.print(f"  {msg}"),
+    )
+
+    safety.start_hotkey_listener()
+    stop_label = cfg.control.emergency_stop_key.upper()
+    mode_label = "DRY-RUN" if dry_run else "LIVE"
+    console.print(
+        f"[bold cyan]启动秘境刷材料 ({mode_label})[/bold cyan] | "
+        f"backend={backend.name} ({backend.resolve_model()}) | "
+        f"runs={farm_cfg.target_runs} | resin={farm_cfg.resin_preference} | "
+        f"profile={target_profile} | budget=¥{farm_cfg.max_cost_cny:.2f} | "
+        f"急停=[{stop_label}]"
+    )
+
+    try:
+        report = task.run()
+    finally:
+        driver.release_all()
+        safety.stop_hotkey_listener()
+
+    summary = Table(title="秘境刷材料运行报告与费用账单")
+    summary.add_column("指标", style="cyan")
+    summary.add_column("数值", style="bold")
+    summary.add_row("完成轮数", f"{report.runs_completed} / {report.target_runs}")
+    summary.add_row("总决策步数 / 跳过加载帧", f"{report.total_steps} / {report.skipped_loading_frames}")
+    summary.add_row("本地战斗小脑调用", f"{report.combat_runs} 次 (共 {report.combat_total_sec:.1f}s，零 Token)")
+    summary.add_row("VLM 调用与 Token", f"{report.vlm_calls} 次 | in={report.prompt_tokens:,} out={report.completion_tokens:,}")
+    summary.add_row("平均延迟 / 预估费用", f"{report.avg_latency_sec:.2f}s | ¥{report.total_cost_cny:.4f}")
+    summary.add_row("结束原因", report.stop_reason)
+    summary.add_row("日志目录", str(report.log_dir))
+    console.print(summary)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kidou", description="genshin-kidou CLI")
     parser.add_argument("--config", default=None, help="config.yaml 路径（默认当前目录）")
@@ -217,6 +377,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_brain.add_argument("--fullscreen", action="store_true", help="未启动原神时回退截取主屏幕")
     p_brain.add_argument("--image", default=None, help="直接指定本地图片文件代替实时截屏")
     p_brain.add_argument("--prompt", default=None, help="自定义测试指令")
+
+    sub.add_parser("list-profiles", help="列出所有本地战斗小脑配队配置")
+
+    p_combat = sub.add_parser("test-combat", help="单独测试本地战斗小脑连招循环")
+    p_combat.add_argument("--profile", default=None, help="配队配置名（默认读取 config.yaml）")
+    p_combat.add_argument("--duration", type=float, default=6.0, help="持续秒数（默认 6.0）")
+    p_combat.add_argument("--dry-run", action="store_true", help="仅演练不发送真实键鼠")
+    p_combat.add_argument("--skip-admin-check", action="store_true", help="跳过管理员权限拦截")
+
+    p_farm = sub.add_parser("domain-farm", help="P0-1 自动刷秘境材料闭环（含实时费用账单与预算熔断）")
+    p_farm.add_argument("--runs", type=int, default=None, help="目标刷本轮数")
+    p_farm.add_argument("--profile", default=None, help="本地战斗小脑配队名")
+    p_farm.add_argument(
+        "--resin",
+        choices=["condensed_first", "original_only", "condensed_only"],
+        default=None,
+        help="树脂使用策略",
+    )
+    p_farm.add_argument("--backend", default=None, help="VLM 后端: volcengine | opencode | ollama")
+    p_farm.add_argument("--max-cost", type=float, default=None, help="预算熔断上限（人民币）")
+    p_farm.add_argument("--dry-run", action="store_true", help="仅演练不发送真实键鼠")
+    p_farm.add_argument("--fullscreen", action="store_true", help="未启动原神时回退截取主屏幕")
+    p_farm.add_argument("--skip-admin-check", action="store_true", help="跳过管理员权限拦截")
 
     return parser
 
@@ -239,6 +422,28 @@ def main(argv: list[str] | None = None) -> int:
             fullscreen=args.fullscreen,
             image_path=args.image,
             prompt=args.prompt,
+        )
+    if args.command == "list-profiles":
+        return cmd_list_profiles(cfg)
+    if args.command == "test-combat":
+        return cmd_test_combat(
+            cfg,
+            profile_name=args.profile,
+            duration_sec=args.duration,
+            dry_run=args.dry_run,
+            skip_admin_check=args.skip_admin_check,
+        )
+    if args.command == "domain-farm":
+        return cmd_domain_farm(
+            cfg,
+            runs=args.runs,
+            profile_name=args.profile,
+            resin=args.resin,
+            backend_name=args.backend,
+            max_cost=args.max_cost,
+            dry_run=args.dry_run,
+            fullscreen=args.fullscreen,
+            skip_admin_check=args.skip_admin_check,
         )
     return 0
 

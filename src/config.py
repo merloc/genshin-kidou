@@ -60,6 +60,23 @@ class PathsConfig:
 
 
 @dataclass
+class CombatConfig:
+    profiles_dir: str = "src/combat/profiles"
+    default_profile: str = "default"
+    default_duration_sec: float = 12.0
+
+
+@dataclass
+class DomainFarmConfig:
+    target_runs: int = 4
+    resin_preference: str = "condensed_first"
+    max_steps_per_run: int = 25
+    max_total_steps: int = 120
+    max_cost_cny: float = 2.0
+    save_debug_frames: bool = True
+
+
+@dataclass
 class AppConfig:
     active_backend: str
     backends: dict[str, BackendConfig]
@@ -67,6 +84,8 @@ class AppConfig:
     control: ControlConfig
     paths: PathsConfig
     project_root: Path
+    combat: CombatConfig = field(default_factory=CombatConfig)
+    domain_farm: DomainFarmConfig = field(default_factory=DomainFarmConfig)
 
     def get_backend(self, name: str | None = None) -> BackendConfig:
         target = name or self.active_backend
@@ -86,6 +105,10 @@ class AppConfig:
         p = self.project_root / self.paths.routes_dir
         p.mkdir(parents=True, exist_ok=True)
         return p
+
+    @property
+    def combat_profiles_path(self) -> Path:
+        return self.project_root / self.combat.profiles_dir
 
 
 def _parse_backend(name: str, raw: dict[str, Any]) -> BackendConfig:
@@ -150,6 +173,23 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         routes_dir=str(raw_paths.get("routes_dir", "routes")),
     )
 
+    raw_combat = data.get("combat", {})
+    combat = CombatConfig(
+        profiles_dir=str(raw_combat.get("profiles_dir", "src/combat/profiles")),
+        default_profile=str(raw_combat.get("default_profile", "default")),
+        default_duration_sec=float(raw_combat.get("default_duration_sec", 12.0)),
+    )
+
+    raw_farm = data.get("domain_farm", {})
+    domain_farm = DomainFarmConfig(
+        target_runs=int(raw_farm.get("target_runs", 4)),
+        resin_preference=str(raw_farm.get("resin_preference", "condensed_first")),
+        max_steps_per_run=int(raw_farm.get("max_steps_per_run", 25)),
+        max_total_steps=int(raw_farm.get("max_total_steps", 120)),
+        max_cost_cny=float(raw_farm.get("max_cost_cny", 2.0)),
+        save_debug_frames=bool(raw_farm.get("save_debug_frames", True)),
+    )
+
     active_backend = os.getenv("KIDOU_BACKEND", "").strip() or str(
         data.get("active_backend", "volcengine")
     )
@@ -161,6 +201,8 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         control=control,
         paths=paths,
         project_root=root,
+        combat=combat,
+        domain_farm=domain_farm,
     )
 
 

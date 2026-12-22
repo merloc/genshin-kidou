@@ -1,0 +1,19 @@
+name: neuvillette_hyper
+description: 那维莱特龙王队（芙宁娜EQ + 万叶E + 盾奶E + 那维莱特EQ重击转圈）
+slots:
+  "1": "那维莱特"
+  "2": "芙宁娜"
+  "3": "万叶/风辅"
+  "4": "盾奶/治疗"
+rotation:
+  - { action: switch, target: "2", wait_after: 0.25 }
+  - { action: skill, wait_after: 0.2 }
+  - { action: burst, wait_after: 0.45 }
+  - { action: switch, target: "3", wait_after: 0.25 }
+  - { action: skill, wait_after: 0.35 }
+  - { action: switch, target: "4", wait_after: 0.25 }
+  - { action: skill, wait_after: 0.25 }
+  - { action: switch, target: "1", wait_after: 0.25 }
+  - { action: skill, wait_after: 0.2 }
+  - { action: burst, wait_after: 0.45 }
+  - { action: charge, duration: 3.0, spin_deg: 360, wait_after: 0.15 }

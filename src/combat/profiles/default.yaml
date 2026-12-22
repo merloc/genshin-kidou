@@ -1,0 +1,20 @@
+name: default
+description: 通用四人配队循环（轮切放 E/Q + 站场普攻 + 闪避）
+slots:
+  "1": "副C/挂元素"
+  "2": "辅助/增伤"
+  "3": "盾奶/治疗"
+  "4": "站场主C"
+rotation:
+  - { action: switch, target: "1", wait_after: 0.25 }
+  - { action: skill, wait_after: 0.2 }
+  - { action: burst, wait_after: 0.4 }
+  - { action: switch, target: "2", wait_after: 0.25 }
+  - { action: skill, wait_after: 0.2 }
+  - { action: burst, wait_after: 0.4 }
+  - { action: switch, target: "3", wait_after: 0.25 }
+  - { action: skill, wait_after: 0.2 }
+  - { action: switch, target: "4", wait_after: 0.25 }
+  - { action: skill, wait_after: 0.2 }
+  - { action: attack, duration: 2.4, wait_after: 0.1 }
+  - { action: dash, wait_after: 0.15 }

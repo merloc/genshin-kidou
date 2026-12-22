@@ -234,9 +234,10 @@ f:\codex cli\genshin\
 - [x] 完成统一 OpenAI 兼容 VLM 客户端（火山方舟 / OpenCode / 本地 Ollama 一键切换 + Token/费用统计 + JSON 回退解析）与 CLI 自检命令（`check-env` / `test-capture` / `test-input` / `test-brain`），单元测试 `7 passed`。
   - *注：待用户填入 `.env` Key 并打开原神窗口后，可一键执行 `test-input` 与 `test-brain` 完成实机端到端校验。*
 
-### Milestone 2：P0-1 清理体力（秘境自动刷材料闭环）
-- [ ] 编写贴合你 4 人队的本地战斗小脑配置。
-- [ ] 跑通“进门开钥匙 → 战斗 → 领古树选树脂 → 再次挑战”闭环，输出实时费用账单。
+### Milestone 2：P0-1 清理体力（秘境自动刷材料闭环）✅ 已完成（2026-12-23）
+- [x] 实现本地 30Hz 配队战斗小脑（`src/combat/`）：YAML 配队加载校验、中断安全循环（`switch`/`skill`/`skill_hold` 转圈/`burst`/`attack`/`charge` 转圈/`dash`/`jump`/`wait`），内置 `default`、`nahida_hyperbloom`、`neuvillette_hyper` 3 套配置。
+- [x] 实现秘境闭环主控与轻量视觉检测（`src/tasks/domain_detectors.py`、`src/tasks/domain_farm.py`）：跳过纯白/纯黑加载帧（零 Token）、红血条启发式提示、单帧无状态 VLM 决策（`run_combat` / `complete_run_and_click`）、单轮/总步数上限、预算熔断、`F12` 急停全松键与 `trace.jsonl` 实时账单。
+- [x] 新增 CLI 命令 `list-profiles`、`test-combat`、`domain-farm` 与单元测试 `tests/test_milestone2.py`（全套 `16 passed`，含 Milestone 1 回归测试）。
 
 ### Milestone 3：P0-2 大世界刷材料（中脑视觉导航落地）
 - [ ] 实现小地图玩家朝向识别 + 黄色讨伐标追踪 + 卡死检测（`src/nav/minimap.py`, `tracker.py`）。

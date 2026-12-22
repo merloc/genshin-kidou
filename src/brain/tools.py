@@ -108,6 +108,60 @@ MILESTONE1_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+DOMAIN_FARM_TOOLS: list[dict[str, Any]] = [
+    *MILESTONE1_TOOLS,
+    {
+        "type": "function",
+        "function": {
+            "name": "run_combat",
+            "description": "启动本地 30Hz 配队战斗小脑执行连招循环（期间零 Token 消耗）。战斗阶段必须调用此工具，不要手动逐下点击。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "duration_sec": {
+                        "type": "number",
+                        "minimum": 3.0,
+                        "maximum": 30.0,
+                        "default": 12.0,
+                        "description": "本轮战斗循环持续秒数",
+                    },
+                    "profile": {
+                        "type": "string",
+                        "description": "可选：指定配队配置名（留空使用默认配置）",
+                    },
+                },
+                "required": ["duration_sec"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "complete_run_and_click",
+            "description": "在奖励结算界面（可见“再次挑战”或“退出秘境”按钮）调用：一次性记录本轮刷本完成并点击目标按钮。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "next_action": {
+                        "type": "string",
+                        "enum": ["retry", "exit"],
+                        "description": "还需继续刷选 retry（点击再次挑战），已达目标轮数选 exit（点击退出秘境）",
+                    },
+                    "x": {"type": "integer", "minimum": 0, "maximum": 1000, "description": "按钮归一化横坐标 0~1000"},
+                    "y": {"type": "integer", "minimum": 0, "maximum": 1000, "description": "按钮归一化纵坐标 0~1000"},
+                    "resin_used": {
+                        "type": "string",
+                        "enum": ["condensed", "original", "unknown"],
+                        "default": "unknown",
+                        "description": "本轮消耗的树脂类型",
+                    },
+                },
+                "required": ["next_action", "x", "y"],
+            },
+        },
+    },
+]
+
 
 def _extract_json_objects(text: str) -> list[dict[str, Any]]:
     """Fallback parser extracting JSON tool-call dicts from markdown or raw text."""

@@ -29,11 +29,20 @@ Copy-Item .env.example .env
 
 # 5. 测试大模型视觉理解、Tool Calling 与费用估算（--backend 可切 volcengine / opencode / ollama）
 .\.venv\Scripts\python.exe -m src.main test-brain --backend volcengine --fullscreen
+
+# 6. 查看本地战斗小脑配队配置（可在 src/combat/profiles/ 自定义你的 4 人队）
+.\.venv\Scripts\python.exe -m src.main list-profiles
+
+# 7. 单独演练本地战斗小脑（零 Token；去掉 --dry-run 前请用管理员 PowerShell）
+.\.venv\Scripts\python.exe -m src.main test-combat --profile nahida_hyperbloom --duration 6 --dry-run
+
+# 8. 启动 P0-1 自动刷秘境材料闭环（支持 --runs / --resin / --profile / --max-cost）
+.\.venv\Scripts\python.exe -m src.main domain-farm --runs 4 --resin condensed_first --profile default --max-cost 1.0
 ```
 
 ## 状态
 - [x] **v0.1**：完成技术方案 v2.0 与仓库初始化
 - [x] **Milestone 1**：`dxcam` 截屏 + 管理员 `SendInput` 硬件扫描码驱动 + `F12` 急停 + 统一 VLM 接入层与 CLI 自检
-- [ ] **Milestone 2**：P0-1 秘境自动刷材料闭环
+- [x] **Milestone 2**：P0-1 秘境自动刷材料闭环（本地战斗小脑 + 3 套配队 + 跳过加载帧 + 预算熔断 + 费用账单）
 - [ ] **Milestone 3**：P0-2 大世界讨伐追踪 + 特产路线录制与 AI 护航回放
 - [ ] **Milestone 4**：本地 4070 Ti 对比实测 + 置顶透明 HUD 悬浮窗

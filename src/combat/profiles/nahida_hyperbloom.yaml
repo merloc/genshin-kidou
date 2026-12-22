@@ -1,0 +1,19 @@
+name: nahida_hyperbloom
+description: 草行久绽放队（纳西妲长E转圈扫怪 + 行秋QE + 久岐忍E + 站场普攻）
+slots:
+  "1": "纳西妲"
+  "2": "行秋"
+  "3": "久岐忍"
+  "4": "站场输出"
+rotation:
+  - { action: switch, target: "1", wait_after: 0.25 }
+  - { action: skill_hold, duration: 0.65, spin_deg: 180, wait_after: 0.15 }
+  - { action: burst, wait_after: 0.45 }
+  - { action: switch, target: "2", wait_after: 0.25 }
+  - { action: burst, wait_after: 0.4 }
+  - { action: skill, wait_after: 0.25 }
+  - { action: switch, target: "3", wait_after: 0.25 }
+  - { action: skill, wait_after: 0.2 }
+  - { action: switch, target: "4", wait_after: 0.25 }
+  - { action: attack, duration: 3.0, wait_after: 0.1 }
+  - { action: dash, wait_after: 0.15 }
