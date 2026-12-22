@@ -89,3 +89,32 @@ class ActionPrimitives:
         dur = max(0.1, min(20.0, float(seconds)))
         self.driver.safety.sleep(dur)
         return f"waited {dur:.2f}s"
+
+    def scan_and_collect_nearby(self, seconds: float = 4.0) -> str:
+        """Sweep camera slowly while spamming F and taking tiny steps to collect nearby drops/flowers/chests."""
+        dur = max(0.3, min(15.0, float(seconds)))
+        deadline = time.perf_counter() + dur
+        next_sweep = time.perf_counter() + 0.55
+        f_presses = 0
+        sweeps = 0
+        try:
+            while True:
+                self.driver.safety.check_or_raise()
+                now = time.perf_counter()
+                if now >= deadline:
+                    break
+                self.driver.press_key("f", hold_sec=0.04)
+                f_presses += 1
+                if now >= next_sweep:
+                    self.turn_camera(35.0, 0.0)
+                    self.driver.key_down("w")
+                    try:
+                        self.driver.safety.sleep(min(0.12, max(0.0, deadline - time.perf_counter())))
+                    finally:
+                        self.driver.key_up("w", bypass_stop_check=True)
+                    sweeps += 1
+                    next_sweep = time.perf_counter() + 0.55
+                self.driver.safety.sleep(min(0.14, max(0.0, deadline - time.perf_counter())))
+        finally:
+            self.driver.key_up("w", bypass_stop_check=True)
+        return f"scanned and collected for {dur:.2f}s (f_presses={f_presses}, sweeps={sweeps})"

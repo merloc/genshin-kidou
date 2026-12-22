@@ -1,0 +1,28 @@
+{
+  "name": "qingxin_sample",
+  "material": "清心",
+  "description": "模板示例：传送落地后短程奔跑并扫荡采集清心（建议用 record-route 按你的实际锚点重录）",
+  "teleport_hint": "璃月绝云间 / 庆云顶附近高处传送锚点",
+  "created_at": "2026-12-23T00:00:00",
+  "waypoints": [
+    {
+      "action": "move_forward",
+      "seconds": 0.4,
+      "sprint": false,
+      "spam_f": true,
+      "target_heading_deg": 0.0,
+      "note": "传送落地后向前微移靠近崖边清心"
+    },
+    {
+      "action": "turn",
+      "dx_deg": 20.0,
+      "dy_deg": 0.0,
+      "note": "轻微调整朝向"
+    },
+    {
+      "action": "collect",
+      "seconds": 1.2,
+      "note": "扫荡采集周围清心（开启 --with-vlm 时将询问大模型辅助定位）"
+    }
+  ]
+}

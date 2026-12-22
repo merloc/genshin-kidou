@@ -20,7 +20,7 @@ from src.capture.screen import (
     get_primary_monitor_rect,
 )
 from src.combat import CombatRunner, list_combat_profiles
-from src.config import AppConfig, DomainFarmConfig, load_config
+from src.config import AppConfig, DomainFarmConfig, WorldHuntConfig, load_config
 from src.control import (
     ActionPrimitives,
     EmergencyStopTriggered,
@@ -28,7 +28,18 @@ from src.control import (
     WinInputDriver,
     is_admin,
 )
-from src.tasks import DomainFarmTask
+from src.nav import (
+    RouteRecorder,
+    RouteReplayer,
+    TrackingNavigator,
+    annotate_minimap,
+    detect_oculus_star,
+    detect_player_heading,
+    detect_yellow_tracking_marker,
+    list_routes,
+    load_route,
+)
+from src.tasks import DomainFarmTask, MaterialRouteTask, WorldHuntTask
 
 console = Console()
 
@@ -358,6 +369,267 @@ def cmd_domain_farm(
     return 0
 
 
+def cmd_test_minimap(cfg: AppConfig, fullscreen: bool, image_path: str | None) -> int:
+    if image_path:
+        img = cv2.imread(image_path)
+        if img is None:
+            raise FileNotFoundError(f"无法读取图片: {image_path}")
+        img = cv2.resize(img, (cfg.game.target_width, cfg.game.target_height))
+    else:
+        capturer = ScreenCapturer(cfg.game)
+        img = capturer.capture_game(fallback_fullscreen=fullscreen).target_bgr
+
+    mm = crop_minimap(img, cfg.game.minimap_roi)
+    heading = detect_player_heading(mm)
+    marker = detect_yellow_tracking_marker(mm)
+    oculus = detect_oculus_star(mm)
+    annotated = annotate_minimap(mm, heading, marker, oculus)
+
+    ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_dir = cfg.logs_path / f"minimap_{ts}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_file = out_dir / "minimap_annotated.jpg"
+    cv2.imwrite(str(out_file), annotated)
+
+    table = Table(title="小地图视觉感知测试 (Milestone 3)")
+    table.add_column("指标", style="cyan")
+    table.add_column("结果", style="bold")
+    table.add_row("玩家箭头朝向角", f"{heading:.1f}°" if heading is not None else "未检测到")
+    table.add_row(
+        "黄色讨伐追踪标",
+        f"方位 {marker.angle_deg:.1f}° | 距离比 {marker.norm_dist:.2f} | 面积 {marker.area:.0f}"
+        if marker is not None
+        else "未检测到",
+    )
+    table.add_row(
+        "疑似神瞳白星",
+        f"方位 {oculus.angle_deg:.1f}° | 距离比 {oculus.norm_dist:.2f}"
+        if oculus is not None
+        else "未检测到",
+    )
+    table.add_row("标注输出图", str(out_file))
+    console.print(table)
+    return 0
+
+
+def cmd_world_hunt(
+    cfg: AppConfig,
+    monster: str | None,
+    camps: int | None,
+    profile_name: str | None,
+    backend_name: str | None,
+    max_cost: float | None,
+    dry_run: bool,
+    fullscreen: bool,
+    skip_admin_check: bool,
+) -> int:
+    if not dry_run and not skip_admin_check and not is_admin():
+        console.print(
+            "[red]错误：当前终端没有管理员权限，向原神发按键会被系统拦截。[/red]\n"
+            "请以管理员身份运行 PowerShell，或追加 `--dry-run` 做安全演练。"
+        )
+        return 1
+
+    backend = cfg.get_backend(backend_name)
+    hunt_cfg = WorldHuntConfig(
+        target_monster=monster or cfg.world_hunt.target_monster,
+        target_camps=camps if camps is not None else cfg.world_hunt.target_camps,
+        max_steps_per_camp=cfg.world_hunt.max_steps_per_camp,
+        max_total_steps=cfg.world_hunt.max_total_steps,
+        max_cost_cny=max_cost if max_cost is not None else cfg.world_hunt.max_cost_cny,
+        save_debug_frames=cfg.world_hunt.save_debug_frames,
+    )
+    target_profile = profile_name or cfg.combat.default_profile
+
+    brain_client = VLMBrainClient(backend)
+    safety = SafetyGuard(stop_key=cfg.control.emergency_stop_key)
+    driver = WinInputDriver(safety=safety, dry_run=dry_run)
+    capturer = ScreenCapturer(cfg.game)
+    primitives = ActionPrimitives(
+        driver=driver,
+        control_config=cfg.control,
+        window_rect_provider=lambda: capturer.find_window() or get_primary_monitor_rect(),
+    )
+    combat_runner = CombatRunner(
+        driver=driver, primitives=primitives, profiles_dir=cfg.combat_profiles_path
+    )
+    navigator = TrackingNavigator(
+        capturer=capturer,
+        primitives=primitives,
+        game_config=cfg.game,
+        nav_config=cfg.navigation,
+        fallback_fullscreen=fullscreen,
+        on_event=lambda msg: console.print(f"    [dim]{msg}[/dim]"),
+    )
+    task = WorldHuntTask(
+        app_config=cfg,
+        hunt_config=hunt_cfg,
+        capturer=capturer,
+        primitives=primitives,
+        combat_runner=combat_runner,
+        navigator=navigator,
+        brain_client=brain_client,
+        combat_profile=target_profile,
+        fallback_fullscreen=fullscreen,
+        on_event=lambda msg: console.print(f"  {msg}"),
+    )
+
+    safety.start_hotkey_listener()
+    stop_label = cfg.control.emergency_stop_key.upper()
+    mode_label = "DRY-RUN" if dry_run else "LIVE"
+    console.print(
+        f"[bold cyan]启动大世界讨伐刷材料 ({mode_label})[/bold cyan] | "
+        f"monster={hunt_cfg.target_monster} | camps={hunt_cfg.target_camps} | "
+        f"backend={backend.name} | budget=¥{hunt_cfg.max_cost_cny:.2f} | 急停=[{stop_label}]"
+    )
+    try:
+        report = task.run()
+    finally:
+        driver.release_all()
+        safety.stop_hotkey_listener()
+
+    summary = Table(title="大世界讨伐运行报告与费用账单")
+    summary.add_column("指标", style="cyan")
+    summary.add_column("数值", style="bold")
+    summary.add_row("目标怪物 / 完成营地", f"{report.target_monster} | {report.camps_cleared} / {report.target_camps}")
+    summary.add_row("顺路开箱 / 神瞳提醒", f"{report.chests_opened} / {report.oculus_alerts}")
+    summary.add_row("中脑导航 / 本地战斗", f"{report.nav_runs} 次 / {report.combat_runs} 次 ({report.combat_total_sec:.1f}s)")
+    summary.add_row("VLM 调用与 Token", f"{report.vlm_calls} 次 | in={report.prompt_tokens:,} out={report.completion_tokens:,}")
+    summary.add_row("平均延迟 / 预估费用", f"{report.avg_latency_sec:.2f}s | ¥{report.total_cost_cny:.4f}")
+    summary.add_row("结束原因", report.stop_reason)
+    summary.add_row("日志目录", str(report.log_dir))
+    console.print(summary)
+    return 0
+
+
+def cmd_list_routes(cfg: AppConfig) -> int:
+    routes = list_routes(cfg.routes_path)
+    table = Table(title=f"大世界特产采集路线列表 ({cfg.routes_path})")
+    table.add_column("路线名", style="cyan")
+    table.add_column("材料")
+    table.add_column("航点数", justify="right")
+    table.add_column("传送锚点提示")
+    for r in routes:
+        table.add_row(r.name, r.material or "-", str(len(r.waypoints)), r.teleport_hint or "-")
+    console.print(table)
+    return 0
+
+
+def cmd_record_route(
+    cfg: AppConfig,
+    name: str,
+    material: str,
+    teleport_hint: str,
+    description: str,
+    fullscreen: bool,
+) -> int:
+    capturer = ScreenCapturer(cfg.game)
+    recorder = RouteRecorder(
+        game_config=cfg.game,
+        capturer=capturer,
+        stop_key="f10",
+        cancel_key=cfg.control.emergency_stop_key,
+        fallback_fullscreen=fullscreen,
+    )
+    console.print(
+        f"[bold cyan]开始录制路线[/bold cyan] '{name}' (材料={material}) —— "
+        f"请切回原神跑一遍，按 [green]F10[/green] 保存，按 [yellow]{cfg.control.emergency_stop_key.upper()}[/yellow] 取消。"
+    )
+    route, saved_path = recorder.record(
+        name=name,
+        material=material,
+        teleport_hint=teleport_hint,
+        description=description,
+        routes_dir=cfg.routes_path,
+    )
+    if saved_path is None:
+        console.print("[yellow]已取消录制，未保存路线文件。[/yellow]")
+        return 0
+    console.print(f"[bold green]录制保存成功！[/bold green] {saved_path} (共 {len(route.waypoints)} 个航点)")
+    return 0
+
+
+def cmd_run_route(
+    cfg: AppConfig,
+    route_name: str,
+    profile_name: str | None,
+    backend_name: str | None,
+    with_vlm: bool,
+    auto_teleport: bool,
+    max_cost: float,
+    dry_run: bool,
+    fullscreen: bool,
+    skip_admin_check: bool,
+) -> int:
+    if not dry_run and not skip_admin_check and not is_admin():
+        console.print(
+            "[red]错误：当前终端没有管理员权限，向原神发按键会被系统拦截。[/red]\n"
+            "请以管理员身份运行 PowerShell，或追加 `--dry-run` 做安全演练。"
+        )
+        return 1
+
+    route = load_route(route_name, cfg.routes_path)
+    brain_client = VLMBrainClient(cfg.get_backend(backend_name)) if with_vlm else None
+    safety = SafetyGuard(stop_key=cfg.control.emergency_stop_key)
+    driver = WinInputDriver(safety=safety, dry_run=dry_run)
+    capturer = ScreenCapturer(cfg.game)
+    primitives = ActionPrimitives(
+        driver=driver,
+        control_config=cfg.control,
+        window_rect_provider=lambda: capturer.find_window() or get_primary_monitor_rect(),
+    )
+    combat_runner = CombatRunner(
+        driver=driver, primitives=primitives, profiles_dir=cfg.combat_profiles_path
+    )
+    replayer = RouteReplayer(
+        capturer=capturer,
+        primitives=primitives,
+        game_config=cfg.game,
+        nav_config=cfg.navigation,
+        fallback_fullscreen=fullscreen,
+        on_event=lambda msg: console.print(f"    [dim]{msg}[/dim]"),
+    )
+    task = MaterialRouteTask(
+        app_config=cfg,
+        route=route,
+        capturer=capturer,
+        primitives=primitives,
+        combat_runner=combat_runner,
+        replayer=replayer,
+        brain_client=brain_client,
+        combat_profile=profile_name or cfg.combat.default_profile,
+        auto_teleport=auto_teleport,
+        max_cost_cny=max_cost,
+        on_event=lambda msg: console.print(f"  {msg}"),
+    )
+
+    safety.start_hotkey_listener()
+    mode_label = "DRY-RUN" if dry_run else "LIVE"
+    escort_label = "VLM 护航" if with_vlm else "纯本地零 Token"
+    console.print(
+        f"[bold cyan]回放特产路线 ({mode_label} | {escort_label})[/bold cyan] | "
+        f"route={route.name} ({route.material}, {len(route.waypoints)} 航点) | "
+        f"急停=[{cfg.control.emergency_stop_key.upper()}]"
+    )
+    try:
+        report = task.run()
+    finally:
+        driver.release_all()
+        safety.stop_hotkey_listener()
+
+    summary = Table(title="特产路线回放报告")
+    summary.add_column("指标", style="cyan")
+    summary.add_column("数值", style="bold")
+    summary.add_row("路线 / 材料", f"{report.route_name} ({report.material})")
+    summary.add_row("完成航点", f"{report.waypoints_completed} / {report.total_waypoints}")
+    summary.add_row("中途战斗 / 脱困 / 神瞳提醒", f"{report.combats_triggered} / {report.unstuck_calls} / {report.oculus_alerts}")
+    summary.add_row("VLM 调用 / 预估费用", f"{report.vlm_calls} 次 / ¥{report.total_cost_cny:.4f}")
+    summary.add_row("结束原因", report.stop_reason)
+    summary.add_row("日志目录", str(report.log_dir))
+    console.print(summary)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kidou", description="genshin-kidou CLI")
     parser.add_argument("--config", default=None, help="config.yaml 路径（默认当前目录）")
@@ -401,6 +673,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_farm.add_argument("--fullscreen", action="store_true", help="未启动原神时回退截取主屏幕")
     p_farm.add_argument("--skip-admin-check", action="store_true", help="跳过管理员权限拦截")
 
+    p_mm = sub.add_parser("test-minimap", help="测试左上角小地图朝向、黄色追踪标与神瞳白星检测")
+    p_mm.add_argument("--fullscreen", action="store_true", help="未启动原神时回退截取主屏幕")
+    p_mm.add_argument("--image", default=None, help="直接指定本地图片文件代替实时截屏")
+
+    p_hunt = sub.add_parser("world-hunt", help="P0-2a 冒险之证讨伐追踪刷怪物材料（含顺路开箱）")
+    p_hunt.add_argument("--monster", default=None, help="目标怪物名称（默认读取 config.yaml）")
+    p_hunt.add_argument("--camps", type=int, default=None, help="目标清理营地数")
+    p_hunt.add_argument("--profile", default=None, help="本地战斗小脑配队名")
+    p_hunt.add_argument("--backend", default=None, help="VLM 后端: volcengine | opencode | ollama")
+    p_hunt.add_argument("--max-cost", type=float, default=None, help="预算熔断上限（人民币）")
+    p_hunt.add_argument("--dry-run", action="store_true", help="仅演练不发送真实键鼠")
+    p_hunt.add_argument("--fullscreen", action="store_true", help="未启动原神时回退截取主屏幕")
+    p_hunt.add_argument("--skip-admin-check", action="store_true", help="跳过管理员权限拦截")
+
+    sub.add_parser("list-routes", help="列出 routes/ 下所有特产采集路线")
+
+    p_rec = sub.add_parser("record-route", help="录制一条大世界特产采集路线（F10 结束保存，F12 取消）")
+    p_rec.add_argument("--name", required=True, help="路线文件名（不含 .json）")
+    p_rec.add_argument("--material", default="清心", help="目标材料名")
+    p_rec.add_argument("--teleport-hint", default="", help="起点传送锚点提示")
+    p_rec.add_argument("--description", default="", help="路线说明")
+    p_rec.add_argument("--fullscreen", action="store_true", help="未启动原神时回退截取主屏幕")
+
+    p_run_r = sub.add_parser("run-route", help="P0-2b 回放大世界特产采集路线（默认零 Token，可加 --with-vlm 护航）")
+    p_run_r.add_argument("--route", required=True, help="路线名称或 JSON 路径")
+    p_run_r.add_argument("--profile", default=None, help="中途遇怪使用的战斗配队名")
+    p_run_r.add_argument("--backend", default=None, help="VLM 后端: volcengine | opencode | ollama")
+    p_run_r.add_argument("--with-vlm", action="store_true", help="启用 VLM 卡墙脱困与采集点视觉定位")
+    p_run_r.add_argument("--auto-teleport", action="store_true", help="回放前先由 VLM 打开地图传送至起点锚点（需 --with-vlm）")
+    p_run_r.add_argument("--max-cost", type=float, default=1.0, help="VLM 护航预算熔断上限（人民币）")
+    p_run_r.add_argument("--dry-run", action="store_true", help="仅演练不发送真实键鼠")
+    p_run_r.add_argument("--fullscreen", action="store_true", help="未启动原神时回退截取主屏幕")
+    p_run_r.add_argument("--skip-admin-check", action="store_true", help="跳过管理员权限拦截")
+
     return parser
 
 
@@ -440,6 +746,44 @@ def main(argv: list[str] | None = None) -> int:
             profile_name=args.profile,
             resin=args.resin,
             backend_name=args.backend,
+            max_cost=args.max_cost,
+            dry_run=args.dry_run,
+            fullscreen=args.fullscreen,
+            skip_admin_check=args.skip_admin_check,
+        )
+    if args.command == "test-minimap":
+        return cmd_test_minimap(cfg, fullscreen=args.fullscreen, image_path=args.image)
+    if args.command == "world-hunt":
+        return cmd_world_hunt(
+            cfg,
+            monster=args.monster,
+            camps=args.camps,
+            profile_name=args.profile,
+            backend_name=args.backend,
+            max_cost=args.max_cost,
+            dry_run=args.dry_run,
+            fullscreen=args.fullscreen,
+            skip_admin_check=args.skip_admin_check,
+        )
+    if args.command == "list-routes":
+        return cmd_list_routes(cfg)
+    if args.command == "record-route":
+        return cmd_record_route(
+            cfg,
+            name=args.name,
+            material=args.material,
+            teleport_hint=args.teleport_hint,
+            description=args.description,
+            fullscreen=args.fullscreen,
+        )
+    if args.command == "run-route":
+        return cmd_run_route(
+            cfg,
+            route_name=args.route,
+            profile_name=args.profile,
+            backend_name=args.backend,
+            with_vlm=args.with_vlm,
+            auto_teleport=args.auto_teleport,
             max_cost=args.max_cost,
             dry_run=args.dry_run,
             fullscreen=args.fullscreen,

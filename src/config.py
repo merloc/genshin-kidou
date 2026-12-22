@@ -77,6 +77,28 @@ class DomainFarmConfig:
 
 
 @dataclass
+class NavigationConfig:
+    heading_deadzone_deg: float = 12.0
+    turn_gain: float = 0.75
+    max_turn_step_deg: float = 55.0
+    step_walk_sec: float = 0.85
+    arrival_norm_dist: float = 0.28
+    stuck_threshold: float = 2.2
+    stuck_max_strikes: int = 3
+    detect_oculus: bool = True
+
+
+@dataclass
+class WorldHuntConfig:
+    target_monster: str = "丘丘人"
+    target_camps: int = 5
+    max_steps_per_camp: int = 20
+    max_total_steps: int = 120
+    max_cost_cny: float = 2.0
+    save_debug_frames: bool = True
+
+
+@dataclass
 class AppConfig:
     active_backend: str
     backends: dict[str, BackendConfig]
@@ -86,6 +108,8 @@ class AppConfig:
     project_root: Path
     combat: CombatConfig = field(default_factory=CombatConfig)
     domain_farm: DomainFarmConfig = field(default_factory=DomainFarmConfig)
+    navigation: NavigationConfig = field(default_factory=NavigationConfig)
+    world_hunt: WorldHuntConfig = field(default_factory=WorldHuntConfig)
 
     def get_backend(self, name: str | None = None) -> BackendConfig:
         target = name or self.active_backend
@@ -190,6 +214,28 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         save_debug_frames=bool(raw_farm.get("save_debug_frames", True)),
     )
 
+    raw_nav = data.get("navigation", {})
+    navigation = NavigationConfig(
+        heading_deadzone_deg=float(raw_nav.get("heading_deadzone_deg", 12.0)),
+        turn_gain=float(raw_nav.get("turn_gain", 0.75)),
+        max_turn_step_deg=float(raw_nav.get("max_turn_step_deg", 55.0)),
+        step_walk_sec=float(raw_nav.get("step_walk_sec", 0.85)),
+        arrival_norm_dist=float(raw_nav.get("arrival_norm_dist", 0.28)),
+        stuck_threshold=float(raw_nav.get("stuck_threshold", 2.2)),
+        stuck_max_strikes=int(raw_nav.get("stuck_max_strikes", 3)),
+        detect_oculus=bool(raw_nav.get("detect_oculus", True)),
+    )
+
+    raw_hunt = data.get("world_hunt", {})
+    world_hunt = WorldHuntConfig(
+        target_monster=str(raw_hunt.get("target_monster", "丘丘人")),
+        target_camps=int(raw_hunt.get("target_camps", 5)),
+        max_steps_per_camp=int(raw_hunt.get("max_steps_per_camp", 20)),
+        max_total_steps=int(raw_hunt.get("max_total_steps", 120)),
+        max_cost_cny=float(raw_hunt.get("max_cost_cny", 2.0)),
+        save_debug_frames=bool(raw_hunt.get("save_debug_frames", True)),
+    )
+
     active_backend = os.getenv("KIDOU_BACKEND", "").strip() or str(
         data.get("active_backend", "volcengine")
     )
@@ -203,6 +249,8 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         project_root=root,
         combat=combat,
         domain_farm=domain_farm,
+        navigation=navigation,
+        world_hunt=world_hunt,
     )
 
 

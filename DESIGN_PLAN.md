@@ -239,10 +239,11 @@ f:\codex cli\genshin\
 - [x] 实现秘境闭环主控与轻量视觉检测（`src/tasks/domain_detectors.py`、`src/tasks/domain_farm.py`）：跳过纯白/纯黑加载帧（零 Token）、红血条启发式提示、单帧无状态 VLM 决策（`run_combat` / `complete_run_and_click`）、单轮/总步数上限、预算熔断、`F12` 急停全松键与 `trace.jsonl` 实时账单。
 - [x] 新增 CLI 命令 `list-profiles`、`test-combat`、`domain-farm` 与单元测试 `tests/test_milestone2.py`（全套 `16 passed`，含 Milestone 1 回归测试）。
 
-### Milestone 3：P0-2 大世界刷材料（中脑视觉导航落地）
-- [ ] 实现小地图玩家朝向识别 + 黄色讨伐标追踪 + 卡死检测（`src/nav/minimap.py`, `tracker.py`）。
-- [ ] 跑通 **2a 刷丘丘人面具**：`冒险之证讨伐追踪 → 大脑选锚点传送 → 中脑跑向目标 → 小脑清怪捡面具 → 顺手开解锁宝箱`。
-- [ ] 跑通 **2b 刷清心等特产**：实现 `record_route` 路线录制器 + AI 护航回放 + VLM 视觉精定位摘取。
+### Milestone 3：P0-2 大世界刷材料（中脑视觉导航落地）✅ 已完成（2026-12-23）
+- [x] 实现小地图玩家朝向识别、黄色讨伐追踪标检测、抗雪地误报神瞳白星检测、小地图地形位移卡死检测与自动纠偏跑图（`src/nav/minimap.py`, `src/nav/tracker.py`）。
+- [x] 实现 **2a 刷丘丘人面具**（`src/tasks/world_hunt.py`）：`冒险之证讨伐追踪 → 大脑选锚点传送 → 零 Token 中脑跑向目标 → 遇怪自动切换本地战斗+扫荡捡面具 → 战后顺手开解锁宝箱`。
+- [x] 实现 **2b 刷清心等特产**（`src/nav/recorder.py`, `src/tasks/material_route.py`, `routes/qingxin_sample.json`）：`record-route` 路线录制器 + 默认零 Token 回放 / `--with-vlm` AI 护航脱困与视觉采集精定位。
+- [x] 新增 CLI 命令 `test-minimap`、`world-hunt`、`list-routes`、`record-route`、`run-route` 与单元测试 `tests/test_milestone3.py`（全套 `24 passed`，含 Milestone 1 & 2 回归测试）。
 
 ### Milestone 4：体验加餐（可选）
 - [ ] 实测 4070 Ti 本地 `Ollama + qwen3-vl:4b` 与火山方舟的同场景对比。

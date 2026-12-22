@@ -162,6 +162,96 @@ DOMAIN_FARM_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+_RUN_COMBAT_TOOL: dict[str, Any] = DOMAIN_FARM_TOOLS[len(MILESTONE1_TOOLS)]
+
+_SCAN_COLLECT_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "scan_and_collect_nearby",
+        "description": "在原地小幅度旋转视角并高频按 F 扫荡拾取周围的掉落材料、特产（如清心）或已解锁宝箱。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "seconds": {
+                    "type": "number",
+                    "minimum": 1.0,
+                    "maximum": 10.0,
+                    "default": 4.0,
+                    "description": "扫荡拾取持续秒数",
+                },
+            },
+            "required": ["seconds"],
+        },
+    },
+}
+
+WORLD_HUNT_TOOLS: list[dict[str, Any]] = [
+    *MILESTONE1_TOOLS,
+    _RUN_COMBAT_TOOL,
+    _SCAN_COLLECT_TOOL,
+    {
+        "type": "function",
+        "function": {
+            "name": "follow_tracking_marker",
+            "description": "启动本地零 Token 中脑视觉导航，沿着左上角小地图的黄色讨伐追踪标奔跑。遇怪、卡墙或抵达时会自动交回控制权。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "max_seconds": {
+                        "type": "number",
+                        "minimum": 5.0,
+                        "maximum": 40.0,
+                        "default": 20.0,
+                    },
+                    "sprint": {"type": "boolean", "default": True},
+                },
+                "required": ["max_seconds"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "report_camp_cleared",
+            "description": "确认当前讨伐营地已清理完毕（掉落物已捡、附近已解锁宝箱已开）时调用，用于累计完成营地数并准备追踪下一个目标。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "chests_opened": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 5,
+                        "default": 0,
+                        "description": "本营地顺手开启的宝箱数量",
+                    },
+                    "note": {"type": "string", "default": "", "description": "简短备注"},
+                },
+                "required": ["chests_opened"],
+            },
+        },
+    },
+]
+
+MATERIAL_ROUTE_TOOLS: list[dict[str, Any]] = [
+    *MILESTONE1_TOOLS,
+    _RUN_COMBAT_TOOL,
+    _SCAN_COLLECT_TOOL,
+    {
+        "type": "function",
+        "function": {
+            "name": "replay_route",
+            "description": "传送到达目标锚点后调用：启动本地中脑按录制路线回放采集特产（途中遇怪/卡墙会自动回调）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "route_name": {"type": "string", "description": "路线名称"},
+                },
+                "required": ["route_name"],
+            },
+        },
+    },
+]
+
 
 def _extract_json_objects(text: str) -> list[dict[str, Any]]:
     """Fallback parser extracting JSON tool-call dicts from markdown or raw text."""

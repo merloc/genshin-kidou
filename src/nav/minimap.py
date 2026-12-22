@@ -1,0 +1,238 @@
+"""OpenCV minimap perception: player heading, yellow tracking marker, oculus star, displacement."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+
+@dataclass(frozen=True)
+class MarkerDetection:
+    angle_deg: float
+    norm_dist: float
+    pixel_x: float
+    pixel_y: float
+    area: float
+
+
+def vector_to_bearing_deg(dx: float, dy: float) -> float:
+    """Convert screen-space delta (dx right, dy down) to bearing [0, 360) where 0=North(Up), 90=East(Right)."""
+    return (math.degrees(math.atan2(dx, -dy)) + 360.0) % 360.0
+
+
+def shortest_angle_diff(current_deg: float, target_deg: float) -> float:
+    """Signed shortest turn angle from current_deg to target_deg in (-180, 180]. Positive = turn right."""
+    diff = ((target_deg - current_deg + 180.0) % 360.0) - 180.0
+    if diff == -180.0:
+        return 180.0
+    return diff
+
+
+def _radial_mask(h: int, w: int, inner_ratio: float, outer_ratio: float) -> np.ndarray:
+    cx = (w - 1) / 2.0
+    cy = (h - 1) / 2.0
+    r_half = 0.5 * min(h, w)
+    yy, xx = np.ogrid[:h, :w]
+    dist = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
+    mask = (dist >= inner_ratio * r_half) & (dist <= outer_ratio * r_half)
+    return mask.astype(np.uint8) * 255
+
+
+def detect_player_heading(minimap_bgr: np.ndarray) -> float | None:
+    """Detect player cyan-blue directional arrow heading angle (0=N, 90=E, 180=S, 270=W)."""
+    if minimap_bgr is None or minimap_bgr.size == 0:
+        return None
+    h, w = minimap_bgr.shape[:2]
+    cx = (w - 1) / 2.0
+    cy = (h - 1) / 2.0
+
+    # Central circular mask: r <= 0.24 * min(h, w) == 0.48 * r_half
+    center_mask = _radial_mask(h, w, 0.0, 0.48)
+    hsv = cv2.cvtColor(minimap_bgr, cv2.COLOR_BGR2HSV)
+    cyan_mask = cv2.inRange(hsv, (82, 100, 140), (118, 255, 255))
+    mask = cv2.bitwise_and(cyan_mask, center_mask)
+
+    ys, xs = np.nonzero(mask)
+    if len(xs) < 8:
+        return None
+
+    dxs = xs.astype(np.float64) - cx
+    dys = ys.astype(np.float64) - cy
+    dists = np.hypot(dxs, dys)
+
+    # Use the farthest pixel cluster (within 2.5px of max radius) as the arrow tip,
+    # falling back to top 10% farthest pixels if the tip is broad.
+    max_dist = float(dists.max())
+    tip_mask = dists >= max(0.0, max_dist - 2.5)
+    if int(tip_mask.sum()) >= 3:
+        tip_dx = float(dxs[tip_mask].mean())
+        tip_dy = float(dys[tip_mask].mean())
+    else:
+        tip_count = max(3, int(math.ceil(len(dists) * 0.10)))
+        tip_idx = np.argpartition(dists, -tip_count)[-tip_count:]
+        tip_dx = float(dxs[tip_idx].mean())
+        tip_dy = float(dys[tip_idx].mean())
+    if math.hypot(tip_dx, tip_dy) < 1.5:
+        return None
+
+    return vector_to_bearing_deg(tip_dx, tip_dy)
+
+
+def detect_yellow_tracking_marker(minimap_bgr: np.ndarray) -> MarkerDetection | None:
+    """Detect the golden-yellow Adventurer Handbook tracking marker on the minimap."""
+    if minimap_bgr is None or minimap_bgr.size == 0:
+        return None
+    h, w = minimap_bgr.shape[:2]
+    cx = (w - 1) / 2.0
+    cy = (h - 1) / 2.0
+    r_half = 0.5 * min(h, w)
+
+    ring_mask = _radial_mask(h, w, 0.13, 0.99)
+    hsv = cv2.cvtColor(minimap_bgr, cv2.COLOR_BGR2HSV)
+    yellow_mask = cv2.inRange(hsv, (15, 145, 170), (38, 255, 255))
+    mask = cv2.bitwise_and(yellow_mask, ring_mask)
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    max_area = 0.14 * (math.pi * r_half * r_half)
+
+    best_score = -1.0
+    best_det: MarkerDetection | None = None
+
+    for cnt in contours:
+        area = float(cv2.contourArea(cnt))
+        if area < 10.0 or area > max_area:
+            continue
+        moments = cv2.moments(cnt)
+        if moments["m00"] <= 1e-6:
+            continue
+        mx = float(moments["m10"] / moments["m00"])
+        my = float(moments["m01"] / moments["m00"])
+
+        cnt_mask = np.zeros((h, w), dtype=np.uint8)
+        cv2.drawContours(cnt_mask, [cnt], -1, 255, -1)
+        mean_hsv = cv2.mean(hsv, mask=cnt_mask)
+        score = float(mean_hsv[1]) * float(mean_hsv[2]) * min(area, 250.0)
+        if score > best_score:
+            best_score = score
+            dx = mx - cx
+            dy = my - cy
+            norm_dist = math.hypot(dx, dy) / max(1.0, r_half)
+            best_det = MarkerDetection(
+                angle_deg=vector_to_bearing_deg(dx, dy),
+                norm_dist=norm_dist,
+                pixel_x=mx,
+                pixel_y=my,
+                area=area,
+            )
+
+    return best_det
+
+
+def detect_oculus_star(minimap_bgr: np.ndarray) -> MarkerDetection | None:
+    """Detect pure white 4-point oculus star icon on the minimap with anti-snow contrast check."""
+    if minimap_bgr is None or minimap_bgr.size == 0:
+        return None
+    h, w = minimap_bgr.shape[:2]
+    cx = (w - 1) / 2.0
+    cy = (h - 1) / 2.0
+    r_half = 0.5 * min(h, w)
+
+    ring_mask = _radial_mask(h, w, 0.16, 0.92)
+    hsv = cv2.cvtColor(minimap_bgr, cv2.COLOR_BGR2HSV)
+    white_mask = cv2.inRange(hsv, (0, 0, 235), (180, 35, 255))
+    mask = cv2.bitwise_and(white_mask, ring_mask)
+
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    scale = (min(h, w) / 166.0) ** 2
+    min_area = max(6.0, 10.0 * scale)
+    max_area = max(40.0, 220.0 * scale)
+
+    v_channel = hsv[:, :, 2]
+    best_score = -1.0
+    best_det: MarkerDetection | None = None
+
+    for cnt in contours:
+        area = float(cv2.contourArea(cnt))
+        if area < min_area or area > max_area:
+            continue
+
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        # Anti-snow false positive check: surrounding neighborhood must be darker than pure white
+        pad = 6
+        x1, y1 = max(0, x - pad), max(0, y - pad)
+        x2, y2 = min(w, x + bw + pad), min(h, y + bh + pad)
+        patch_v = v_channel[y1:y2, x1:x2]
+        patch_white = white_mask[y1:y2, x1:x2]
+        bg_mask = (patch_white == 0).astype(np.uint8) * 255
+        if cv2.countNonZero(bg_mask) < 10:
+            continue
+        bg_mean_v = float(cv2.mean(patch_v, mask=bg_mask)[0])
+        if bg_mean_v >= 210.0:
+            continue
+
+        moments = cv2.moments(cnt)
+        if moments["m00"] <= 1e-6:
+            continue
+        mx = float(moments["m10"] / moments["m00"])
+        my = float(moments["m01"] / moments["m00"])
+        contrast = 255.0 - bg_mean_v
+        score = contrast * area
+        if score > best_score:
+            best_score = score
+            dx = mx - cx
+            dy = my - cy
+            best_det = MarkerDetection(
+                angle_deg=vector_to_bearing_deg(dx, dy),
+                norm_dist=math.hypot(dx, dy) / max(1.0, r_half),
+                pixel_x=mx,
+                pixel_y=my,
+                area=area,
+            )
+
+    return best_det
+
+
+def minimap_displacement_score(mm_a: np.ndarray, mm_b: np.ndarray) -> float:
+    """Estimate terrain change on the minimap ring (0 = completely static / stuck)."""
+    if mm_a is None or mm_b is None or mm_a.size == 0 or mm_b.size == 0:
+        return 0.0
+    gray_a = cv2.cvtColor(cv2.resize(mm_a, (120, 120), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+    gray_b = cv2.cvtColor(cv2.resize(mm_b, (120, 120), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+    ring_mask = _radial_mask(120, 120, 0.18, 0.84)
+    diff = cv2.absdiff(gray_a, gray_b)
+    return float(cv2.mean(diff, mask=ring_mask)[0])
+
+
+def annotate_minimap(
+    minimap_bgr: np.ndarray,
+    heading: float | None,
+    marker: MarkerDetection | None,
+    oculus: MarkerDetection | None,
+) -> np.ndarray:
+    """Draw detected heading ray, tracking marker, and oculus star onto a copy of the minimap."""
+    canvas = minimap_bgr.copy()
+    h, w = canvas.shape[:2]
+    cx = int(round((w - 1) / 2.0))
+    cy = int(round((h - 1) / 2.0))
+    r_half = 0.5 * min(h, w)
+
+    if heading is not None:
+        rad = math.radians(heading)
+        ex = int(round(cx + math.sin(rad) * r_half * 0.65))
+        ey = int(round(cy - math.cos(rad) * r_half * 0.65))
+        cv2.line(canvas, (cx, cy), (ex, ey), (255, 255, 0), 2, cv2.LINE_AA)
+        cv2.circle(canvas, (cx, cy), 3, (255, 255, 0), -1)
+
+    if marker is not None:
+        cv2.circle(canvas, (int(round(marker.pixel_x)), int(round(marker.pixel_y))), 8, (0, 255, 255), 2)
+
+    if oculus is not None:
+        cv2.circle(canvas, (int(round(oculus.pixel_x)), int(round(oculus.pixel_y))), 8, (255, 0, 255), 2)
+
+    return canvas
