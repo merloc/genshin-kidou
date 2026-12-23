@@ -276,6 +276,165 @@ def test_volcengine_thinking_disabled_config() -> None:
     assert cfg.game.vlm_height == 540
 
 
+def test_classify_hunt_screen_synthetic() -> None:
+    import numpy as np
+
+    from src.nav.screen_state import classify_hunt_screen
+
+    # 1. Teleport popup
+    tp = np.full((720, 1280, 3), (40, 45, 50), dtype=np.uint8)
+    tp[250:615, 970:1245] = (230, 238, 244)  # cream BGR
+    tp[650:690, 995:1230] = (95, 88, 78)  # dark slate button
+    assert classify_hunt_screen(tp) == "map_teleport_popup"
+
+    # 2. Handbook
+    hb = np.full((720, 1280, 3), (30, 35, 40), dtype=np.uint8)
+    hb[155:520, 690:1050] = (225, 236, 245)  # cream page
+    hb[542:582, 892:1040] = (95, 86, 76)  # dark 追踪 button
+    assert classify_hunt_screen(hb) == "handbook"
+
+    # 3. Overworld (green HP bar)
+    ow = np.full((720, 1280, 3), (60, 70, 50), dtype=np.uint8)
+    ow[672:684, 540:740] = (50, 220, 120)  # bright green HP strip in BGR
+    assert classify_hunt_screen(ow) == "overworld"
+
+    # 4. Paimon menu (warm banner on top-left)
+    pm = np.full((720, 1280, 3), (50, 50, 60), dtype=np.uint8)
+    pm[20:180, 80:480] = (40, 115, 235)  # warm orange-red banner in BGR
+    assert classify_hunt_screen(pm) == "paimon_menu"
+
+
+def test_world_hunt_hybrid_five_camps_fast_path(tmp_path: Path) -> None:
+    import cv2
+    import numpy as np
+
+    from src.brain.cost import CostTracker
+    from src.capture.screen import CapturedFrame, WindowRect
+    from src.combat import CombatRunResult
+    from src.config import ControlConfig, WorldHuntConfig
+    from src.control import ActionPrimitives, SafetyGuard, WinInputDriver
+    from src.nav.tracker import TrackingResult
+    from src.tasks.world_hunt import WorldHuntTask
+
+    cfg = load_config("config.yaml")
+    safety = SafetyGuard(stop_key="f12")
+    driver = WinInputDriver(safety=safety, dry_run=True)
+    rect = WindowRect(hwnd=1, title="原神", left=0, top=0, width=1280, height=720)
+    primitives = ActionPrimitives(
+        driver=driver,
+        control_config=ControlConfig(click_jitter_px=0, action_delay_ms_min=1, action_delay_ms_max=2),
+        window_rect_provider=lambda: rect,
+    )
+
+    def _make_ow(with_badge: bool) -> np.ndarray:
+        img = np.full((720, 1280, 3), (55, 70, 55), dtype=np.uint8)
+        img[672:684, 540:740] = (50, 220, 120)  # green HP bar
+        if with_badge:
+            # Draw white-rimmed dark monster badge inside minimap ROI
+            cv2.circle(img, (75, 92), 11, (245, 245, 245), -1)
+            cv2.circle(img, (75, 92), 9, (50, 38, 40), -1)
+            cv2.circle(img, (75, 92), 4, (245, 245, 245), -1)
+        return img
+
+    def _make_hb() -> np.ndarray:
+        img = np.full((720, 1280, 3), (30, 35, 40), dtype=np.uint8)
+        img[155:520, 690:1050] = (225, 236, 245)
+        img[542:582, 892:1040] = (95, 86, 76)
+        return img
+
+    def _make_map() -> np.ndarray:
+        img = np.full((720, 1280, 3), (95, 130, 95), dtype=np.uint8)
+        # 3 blue teleport waypoints
+        for wx, wy in ((560, 420), (420, 360), (760, 300)):
+            cv2.circle(img, (wx, wy), 11, (245, 245, 245), -1)
+            cv2.circle(img, (wx, wy), 5, (230, 195, 40), -1)
+        # 1 monster badge near (560, 420)
+        cv2.circle(img, (600, 405), 16, (245, 245, 245), -1)
+        cv2.circle(img, (600, 405), 13, (45, 35, 38), -1)
+        cv2.circle(img, (600, 405), 5, (245, 245, 245), -1)
+        return img
+
+    def _make_tp() -> np.ndarray:
+        img = np.full((720, 1280, 3), (40, 45, 50), dtype=np.uint8)
+        img[250:615, 970:1245] = (230, 238, 244)
+        img[650:690, 995:1230] = (95, 88, 78)
+        return img
+
+    class _SimCapturer:
+        def __init__(self) -> None:
+            self.seq = [_make_ow(False), _make_hb()]
+            for _ in range(5):
+                self.seq.extend([_make_map(), _make_tp(), _make_ow(True), _make_ow(False)])
+            self.idx = 0
+
+        def capture_game(self, fallback_fullscreen: bool = False) -> CapturedFrame:
+            img = self.seq[min(self.idx, len(self.seq) - 1)]
+            self.idx += 1
+            return CapturedFrame(
+                raw_bgr=img, target_bgr=img, window_rect=rect, timestamp=0.0, backend_used="sim"
+            )
+
+    class _FakeNav:
+        def follow_tracking_marker(self, max_seconds=22.0, sprint=True, stop_on_enemy=True):
+            return TrackingResult(
+                status="arrived",
+                elapsed_sec=0.1,
+                steps_taken=2,
+                last_marker_dist=0.22,
+                oculus_detected=False,
+                enemy_detected=True,
+                note="arrived",
+            )
+
+    class _FakeCombat:
+        def run_loop(self, profile_name: str, duration_sec: float = 12.0):
+            return CombatRunResult(
+                profile_name=profile_name, elapsed_sec=0.1, cycles_completed=1, steps_executed=4
+            )
+
+    class _FakeBrain:
+        def __init__(self) -> None:
+            self.cost_tracker = CostTracker(0.0, 0.0)
+
+        def decide_from_frame(self, **kwargs) -> BrainDecision:
+            self.cost_tracker.record(100, 20, 0.2)
+            return BrainDecision(
+                backend_name="ollama",
+                model="qwen3-vl:4b",
+                content="click 追踪",
+                tool_calls=[ParsedToolCall(name="click_ui", arguments={"x": 750, "y": 780})],
+                prompt_tokens=100,
+                completion_tokens=20,
+                latency_sec=0.2,
+                estimated_cost_cny=0.0,
+                image_bytes=1000,
+            )
+
+    task = WorldHuntTask(
+        app_config=cfg,
+        hunt_config=WorldHuntConfig(
+            target_monster="深渊法师",
+            target_camps=5,
+            max_steps_per_camp=15,
+            max_total_steps=60,
+            max_cost_cny=1.0,
+            save_debug_frames=False,
+        ),
+        capturer=_SimCapturer(),
+        primitives=primitives,
+        combat_runner=_FakeCombat(),
+        navigator=_FakeNav(),
+        brain_client=_FakeBrain(),
+        enable_fast_path=True,
+        log_dir=tmp_path / "hunt5",
+    )
+    report = task.run()
+    assert report.camps_cleared == 5
+    assert report.vlm_calls == 1
+    assert report.combat_runs == 5
+    assert report.nav_runs == 5
+
+
 def test_ollama_base_url_follows_env_and_default(monkeypatch) -> None:
     monkeypatch.delenv("OLLAMA_HOST", raising=False)
     assert load_config("config.yaml").get_backend("ollama").base_url == "http://127.0.0.1:11470/v1"

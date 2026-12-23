@@ -39,7 +39,7 @@ backends:
     default_api_key: "ollama"
     model: "qwen3-vl:4b"
     timeout_sec: 60
-    max_tokens: 512
+    max_tokens: 1024
     temperature: 0.1
     price_per_1m_input_cny: 0.0
     price_per_1m_output_cny: 0.0
