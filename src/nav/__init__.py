@@ -3,6 +3,7 @@
 from src.nav.minimap import (
     MarkerDetection,
     annotate_minimap,
+    detect_monster_badge_marker,
     detect_oculus_star,
     detect_player_heading,
     detect_yellow_tracking_marker,
@@ -33,6 +34,7 @@ __all__ = [
     "TrackingNavigator",
     "TrackingResult",
     "annotate_minimap",
+    "detect_monster_badge_marker",
     "detect_oculus_star",
     "detect_player_heading",
     "detect_yellow_tracking_marker",

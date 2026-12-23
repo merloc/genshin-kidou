@@ -111,7 +111,7 @@ def test_probe_ollama_status_mocked() -> None:
         "src.brain.benchmark.urllib.request.urlopen",
         return_value=_FakeHttpResp(payload_ready),
     ):
-        st = probe_ollama("http://127.0.0.1:11434/v1", "qwen3-vl:4b")
+        st = probe_ollama("http://127.0.0.1:11470/v1", "qwen3-vl:4b")
         assert st.cli_installed is True
         assert st.service_running is True
         assert st.target_model_ready is True
@@ -122,7 +122,7 @@ def test_probe_ollama_status_mocked() -> None:
         "src.brain.benchmark.urllib.request.urlopen",
         return_value=_FakeHttpResp(payload_other),
     ):
-        st = probe_ollama("http://127.0.0.1:11434/v1", "qwen3-vl:4b")
+        st = probe_ollama("http://127.0.0.1:11470/v1", "qwen3-vl:4b")
         assert st.service_running is True
         assert st.target_model_ready is False
         assert "ollama pull qwen3-vl:4b" in st.install_hint
@@ -132,7 +132,7 @@ def test_probe_ollama_status_mocked() -> None:
         "src.brain.benchmark.urllib.request.urlopen",
         side_effect=OSError("connection refused"),
     ):
-        st = probe_ollama("http://127.0.0.1:11434/v1", "qwen3-vl:4b")
+        st = probe_ollama("http://127.0.0.1:11470/v1", "qwen3-vl:4b")
         assert st.cli_installed is False
         assert st.service_running is False
         assert st.target_model_ready is False
@@ -219,8 +219,9 @@ def test_run_backend_benchmark_mixed_success_and_skip(tmp_path: Path, monkeypatc
 
 
 def test_auto_select_backend_with_available_key(monkeypatch) -> None:
+    monkeypatch.setattr("src.config.load_dotenv", lambda *args, **kwargs: False)
     monkeypatch.delenv("KIDOU_BACKEND", raising=False)
-    monkeypatch.delenv("VOLCENGINE_API_KEY", raising=False)
+    monkeypatch.setenv("VOLCENGINE_API_KEY", "")
     monkeypatch.setenv("OPENCODE_API_KEY", "sk-test-opencode")
 
     cfg = load_config("config.yaml")
@@ -229,3 +230,63 @@ def test_auto_select_backend_with_available_key(monkeypatch) -> None:
     monkeypatch.setenv("KIDOU_BACKEND", "volcengine")
     cfg_override = load_config("config.yaml")
     assert cfg_override.active_backend == "volcengine"
+
+
+def test_detect_monster_badge_marker_synthetic() -> None:
+    import cv2
+    import numpy as np
+
+    from src.nav.minimap import detect_yellow_tracking_marker
+
+    mm = np.full((166, 166, 3), (80, 120, 110), dtype=np.uint8)
+    # Bright white diamond teleport waypoint near North (angle ~0 deg)
+    diamond = np.array([[83, 18], [91, 28], [83, 38], [75, 28]], dtype=np.int32)
+    cv2.fillPoly(mm, [diamond], (250, 250, 250))
+
+    # White-rimmed dark-interior circular monster badge near West (angle ~270 deg)
+    cv2.circle(mm, (38, 83), 11, (245, 245, 245), -1)
+    cv2.circle(mm, (38, 83), 9, (55, 38, 42), -1)
+    cv2.circle(mm, (38, 83), 4, (245, 245, 245), -1)
+
+    det = detect_yellow_tracking_marker(mm)
+    assert det is not None
+    assert 255.0 <= det.angle_deg <= 285.0
+
+
+def test_has_enemy_hp_hint_rejects_vertical_glow() -> None:
+    import numpy as np
+
+    from src.tasks.domain_detectors import has_enemy_hp_hint
+
+    frame = np.full((720, 1280, 3), (35, 35, 40), dtype=np.uint8)
+    # Tall vertical glowing rune/pillar (should NOT trigger HP hint)
+    frame[220:390, 620:655] = (10, 20, 245)
+    assert has_enemy_hp_hint(frame) is False
+
+    # Horizontal red enemy HP strip (SHOULD trigger HP hint)
+    frame2 = np.full((720, 1280, 3), (35, 35, 40), dtype=np.uint8)
+    frame2[220:230, 560:640] = (10, 10, 240)
+    assert has_enemy_hp_hint(frame2) is True
+
+
+def test_volcengine_thinking_disabled_config() -> None:
+    cfg = load_config("config.yaml")
+    assert cfg.backends["volcengine"].thinking == "disabled"
+    assert cfg.game.vlm_width == 960
+    assert cfg.game.vlm_height == 540
+
+
+def test_ollama_base_url_follows_env_and_default(monkeypatch) -> None:
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    assert load_config("config.yaml").get_backend("ollama").base_url == "http://127.0.0.1:11470/v1"
+
+    cases = [
+        ("127.0.0.1:11470", "http://127.0.0.1:11470/v1"),
+        ("http://127.0.0.1:11488/", "http://127.0.0.1:11488/v1"),
+        ("0.0.0.0:11470", "http://127.0.0.1:11470/v1"),
+        (":11470", "http://127.0.0.1:11470/v1"),
+        ("http://127.0.0.1:11470/v1", "http://127.0.0.1:11470/v1"),
+    ]
+    for raw_host, expected in cases:
+        monkeypatch.setenv("OLLAMA_HOST", raw_host)
+        assert load_config("config.yaml").get_backend("ollama").base_url == expected

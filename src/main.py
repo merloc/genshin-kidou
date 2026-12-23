@@ -25,6 +25,7 @@ from src.capture.screen import (
     ScreenCapturer,
     crop_minimap,
     draw_coord_grid,
+    focus_game_window,
     get_primary_monitor_rect,
 )
 from src.combat import CombatRunner, list_combat_profiles
@@ -168,6 +169,8 @@ def cmd_test_input(cfg: AppConfig, dry_run: bool, skip_admin_check: bool) -> int
     )
 
     safety.start_hotkey_listener()
+    if not dry_run and focus_game_window(cfg.game.window_titles):
+        safety.sleep(0.25)
     stop_label = cfg.control.emergency_stop_key.upper()
     mode_label = "DRY-RUN 安全演练" if dry_run else "实机键鼠输出"
     console.print(f"[bold cyan]开始键鼠驱动测试 ({mode_label})[/bold cyan] —— 随时按 [{stop_label}] 急停！")
@@ -225,6 +228,7 @@ def cmd_test_brain(
         user_instruction=prompt or MILESTONE1_DIAGNOSTIC_PROMPT,
         tools=MILESTONE1_TOOLS,
         jpeg_quality=cfg.game.jpeg_quality,
+        vlm_size=(cfg.game.vlm_width, cfg.game.vlm_height),
     )
 
     console.print("[bold green]VLM 响应成功！[/bold green]")
@@ -290,6 +294,8 @@ def cmd_test_combat(
     )
 
     safety.start_hotkey_listener()
+    if not dry_run and focus_game_window(cfg.game.window_titles):
+        safety.sleep(0.25)
     stop_label = cfg.control.emergency_stop_key.upper()
     mode_label = "DRY-RUN 安全演练" if dry_run else "实机键鼠输出"
     console.print(
@@ -398,6 +404,8 @@ def cmd_domain_farm(
     if hud is not None:
         hud.start()
         hud.update(mode_badge="RUNNING", progress=f"0/{farm_cfg.target_runs}")
+    if not dry_run and focus_game_window(cfg.game.window_titles):
+        safety.sleep(0.25)
     try:
         report = task.run()
     finally:
@@ -548,6 +556,8 @@ def cmd_world_hunt(
     if hud is not None:
         hud.start()
         hud.update(mode_badge="NAV", progress=f"0/{hunt_cfg.target_camps}")
+    if not dry_run and focus_game_window(cfg.game.window_titles):
+        safety.sleep(0.25)
     try:
         report = task.run()
     finally:
@@ -700,6 +710,8 @@ def cmd_run_route(
     if hud is not None:
         hud.start()
         hud.update(mode_badge="NAV", progress=f"0/{len(route.waypoints)}")
+    if not dry_run and focus_game_window(cfg.game.window_titles):
+        safety.sleep(0.25)
     try:
         report = task.run()
     finally:

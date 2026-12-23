@@ -14,7 +14,7 @@ from typing import Any, Callable
 import cv2
 import numpy as np
 
-from src.brain.client import VLMBrainClient
+from src.brain.client import VLMBrainClient, resize_for_vlm
 from src.brain.prompts import MILESTONE1_DIAGNOSTIC_PROMPT
 from src.brain.tools import MILESTONE1_TOOLS
 from src.config import AppConfig, BackendConfig
@@ -167,7 +167,7 @@ def probe_ollama(base_url: str, target_model: str, timeout_sec: float = 2.0) -> 
     elif not cli_installed and not service_running:
         hint = f"未检测到 ollama。可执行: winget install Ollama.Ollama，然后 ollama pull {target_model}"
     elif not service_running:
-        hint = f"Ollama 服务未启动。请先运行 `ollama serve`（或打开 Ollama 桌面端），并确保已拉取 {target_model}"
+        hint = f"Ollama 服务未启动 ({api_root})。请先运行 `ollama serve`（或打开 Ollama 桌面端），并确保已拉取 {target_model}"
     else:
         hint = f"Ollama 运行中但缺少目标模型。请执行: ollama pull {target_model}"
 
@@ -404,9 +404,10 @@ def run_backend_benchmark(
             used_fallback = False
             content_preview = ""
 
+            vlm_frame = resize_for_vlm(frame_bgr, (cfg.game.vlm_width, cfg.game.vlm_height))
             for _ in range(rounds):
                 decision = client.decide_from_frame(
-                    frame_bgr=frame_bgr,
+                    frame_bgr=vlm_frame,
                     user_instruction=instruction,
                     tools=MILESTONE1_TOOLS,
                     jpeg_quality=cfg.game.jpeg_quality,

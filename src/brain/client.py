@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+import cv2
 import numpy as np
 from openai import OpenAI
 
@@ -28,6 +29,16 @@ class BrainDecision:
     estimated_cost_cny: float
     image_bytes: int
     used_json_fallback: bool = False
+
+
+def resize_for_vlm(frame_bgr: np.ndarray, vlm_size: tuple[int, int] | None) -> np.ndarray:
+    """Resize BGR frame to target (width, height) for faster, cheaper VLM calls."""
+    if vlm_size is None:
+        return frame_bgr
+    tw, th = int(vlm_size[0]), int(vlm_size[1])
+    if tw > 0 and th > 0 and (frame_bgr.shape[1] != tw or frame_bgr.shape[0] != th):
+        return cv2.resize(frame_bgr, (tw, th), interpolation=cv2.INTER_AREA)
+    return frame_bgr
 
 
 class VLMBrainClient:
@@ -58,9 +69,16 @@ class VLMBrainClient:
         user_instruction: str,
         system_prompt: str = BASE_AGENT_SYSTEM_PROMPT,
         tools: list[dict[str, Any]] | None = MILESTONE1_TOOLS,
-        jpeg_quality: int = 82,
+        jpeg_quality: int = 78,
+        vlm_size: tuple[int, int] | None = None,
     ) -> BrainDecision:
-        b64_img, img_bytes = encode_jpeg_base64(frame_bgr, quality=jpeg_quality)
+        send_frame = frame_bgr
+        if vlm_size is not None:
+            tw, th = int(vlm_size[0]), int(vlm_size[1])
+            if tw > 0 and th > 0 and (frame_bgr.shape[1] != tw or frame_bgr.shape[0] != th):
+                send_frame = cv2.resize(frame_bgr, (tw, th), interpolation=cv2.INTER_AREA)
+
+        b64_img, img_bytes = encode_jpeg_base64(send_frame, quality=jpeg_quality)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
             {
@@ -77,6 +95,24 @@ class VLMBrainClient:
 
         t0 = time.perf_counter()
         used_fallback = False
+        extra_body: dict[str, Any] | None = None
+        if self.backend.thinking:
+            extra_body = {"thinking": {"type": self.backend.thinking}}
+
+        def _create(call_kwargs: dict[str, Any]) -> Any:
+            nonlocal extra_body
+            if extra_body is not None:
+                call_kwargs = {**call_kwargs, "extra_body": extra_body}
+            try:
+                return self.client.chat.completions.create(**call_kwargs)
+            except Exception as inner_exc:
+                msg_low = str(inner_exc).lower()
+                if extra_body is not None and any(k in msg_low for k in ("thinking", "extra_body")):
+                    extra_body = None
+                    clean_kwargs = {k: v for k, v in call_kwargs.items() if k != "extra_body"}
+                    return self.client.chat.completions.create(**clean_kwargs)
+                raise
+
         try:
             kwargs: dict[str, Any] = {
                 "model": self.model,
@@ -87,7 +123,7 @@ class VLMBrainClient:
             if tools:
                 kwargs["tools"] = tools
                 kwargs["tool_choice"] = "auto"
-            resp = self.client.chat.completions.create(**kwargs)
+            resp = _create(kwargs)
         except Exception as exc:
             # Graceful fallback for endpoints/models that reject the `tools` parameter
             if tools and any(k in str(exc).lower() for k in ("tool", "function", "unsupported")):
@@ -96,11 +132,13 @@ class VLMBrainClient:
                     {"role": "system", "content": system_prompt + "\n" + JSON_FALLBACK_SUFFIX},
                     messages[1],
                 ]
-                resp = self.client.chat.completions.create(
-                    model=self.model,
-                    messages=fallback_messages,
-                    max_tokens=self.backend.max_tokens,
-                    temperature=self.backend.temperature,
+                resp = _create(
+                    {
+                        "model": self.model,
+                        "messages": fallback_messages,
+                        "max_tokens": self.backend.max_tokens,
+                        "temperature": self.backend.temperature,
+                    }
                 )
             else:
                 raise

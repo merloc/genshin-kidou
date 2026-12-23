@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 import cv2
 
+from src.brain.client import resize_for_vlm
 from src.brain.prompts import DOMAIN_FARM_SYSTEM_PROMPT
 from src.brain.tools import DOMAIN_FARM_TOOLS, ParsedToolCall
 from src.config import AppConfig, DomainFarmConfig
@@ -49,6 +50,7 @@ class DomainFarmTask:
         combat_profile: str | None = None,
         fallback_fullscreen: bool = False,
         loading_wait_sec: float = 1.5,
+        post_action_settle_sec: float = 0.65,
         log_dir: Path | None = None,
         on_event: Callable[[str], None] | None = None,
     ) -> None:
@@ -61,6 +63,7 @@ class DomainFarmTask:
         self.combat_profile = combat_profile or app_config.combat.default_profile
         self.fallback_fullscreen = fallback_fullscreen
         self.loading_wait_sec = loading_wait_sec
+        self.post_action_settle_sec = post_action_settle_sec
         self._on_event = on_event
 
         if log_dir is None:
@@ -251,8 +254,11 @@ class DomainFarmTask:
                     recent_actions=recent_actions,
                 )
 
+                vlm_frame = resize_for_vlm(
+                    img_bgr, (self.app_config.game.vlm_width, self.app_config.game.vlm_height)
+                )
                 decision = self.brain_client.decide_from_frame(
-                    frame_bgr=img_bgr,
+                    frame_bgr=vlm_frame,
                     user_instruction=user_instruction,
                     system_prompt=DOMAIN_FARM_SYSTEM_PROMPT,
                     tools=DOMAIN_FARM_TOOLS,
@@ -334,6 +340,13 @@ class DomainFarmTask:
                 if should_break:
                     stop_reason = reason
                     break
+
+                if (
+                    call.name in ("click_ui", "press_key")
+                    and self.post_action_settle_sec > 0
+                    and not getattr(self.primitives.driver, "dry_run", False)
+                ):
+                    safety.sleep(self.post_action_settle_sec)
 
                 if steps_in_current_run >= self.farm_config.max_steps_per_run:
                     stop_reason = (

@@ -6,6 +6,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 from dotenv import load_dotenv
@@ -21,6 +22,7 @@ class BackendConfig:
     timeout_sec: int = 30
     max_tokens: int = 512
     temperature: float = 0.1
+    thinking: str = ""
     price_per_1m_input_cny: float = 0.0
     price_per_1m_output_cny: float = 0.0
 
@@ -40,7 +42,9 @@ class GameConfig:
     window_titles: list[str] = field(default_factory=lambda: ["原神", "Genshin Impact"])
     target_width: int = 1280
     target_height: int = 720
-    jpeg_quality: int = 82
+    vlm_width: int = 960
+    vlm_height: int = 540
+    jpeg_quality: int = 78
     minimap_roi: tuple[float, float, float, float] = (0.025, 0.020, 0.155, 0.250)
 
 
@@ -146,16 +150,42 @@ class AppConfig:
         return self.project_root / self.combat.profiles_dir
 
 
+def resolve_ollama_base_url(default_base_url: str) -> str:
+    """Resolve the Ollama OpenAI-compatible base URL, preferring OLLAMA_HOST if set."""
+    raw = os.getenv("OLLAMA_HOST", "").strip()
+    if not raw:
+        return default_base_url
+    if "://" not in raw:
+        raw = f"http://127.0.0.1{raw}" if raw.startswith(":") else f"http://{raw}"
+    parsed = urlsplit(raw)
+    scheme = parsed.scheme or "http"
+    host = parsed.hostname or "127.0.0.1"
+    if host in ("0.0.0.0", "::", ""):
+        host = "127.0.0.1"
+    host_fmt = f"[{host}]" if ":" in host else host
+    netloc = f"{host_fmt}:{parsed.port}" if parsed.port is not None else host_fmt
+    path = parsed.path.rstrip("/")
+    if not path:
+        path = "/v1"
+    elif not path.endswith("/v1"):
+        path = f"{path}/v1"
+    return f"{scheme}://{netloc}{path}"
+
+
 def _parse_backend(name: str, raw: dict[str, Any]) -> BackendConfig:
+    base_url = str(raw["base_url"])
+    if name == "ollama":
+        base_url = resolve_ollama_base_url(base_url)
     return BackendConfig(
         name=name,
-        base_url=str(raw["base_url"]),
+        base_url=base_url,
         model=str(raw["model"]),
         api_key_env=str(raw.get("api_key_env", "")),
         default_api_key=str(raw.get("default_api_key", "")),
         timeout_sec=int(raw.get("timeout_sec", 30)),
         max_tokens=int(raw.get("max_tokens", 512)),
         temperature=float(raw.get("temperature", 0.1)),
+        thinking=str(raw.get("thinking", "")).strip(),
         price_per_1m_input_cny=float(raw.get("price_per_1m_input_cny", 0.0)),
         price_per_1m_output_cny=float(raw.get("price_per_1m_output_cny", 0.0)),
     )
@@ -189,7 +219,9 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         window_titles=list(raw_game.get("window_titles", ["原神", "Genshin Impact"])),
         target_width=int(raw_game.get("target_width", 1280)),
         target_height=int(raw_game.get("target_height", 720)),
-        jpeg_quality=int(raw_game.get("jpeg_quality", 82)),
+        vlm_width=int(raw_game.get("vlm_width", 960)),
+        vlm_height=int(raw_game.get("vlm_height", 540)),
+        jpeg_quality=int(raw_game.get("jpeg_quality", 78)),
         minimap_roi=(float(roi[0]), float(roi[1]), float(roi[2]), float(roi[3])),
     )
 

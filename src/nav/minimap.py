@@ -81,8 +81,75 @@ def detect_player_heading(minimap_bgr: np.ndarray) -> float | None:
     return vector_to_bearing_deg(tip_dx, tip_dy)
 
 
+def detect_monster_badge_marker(minimap_bgr: np.ndarray) -> MarkerDetection | None:
+    """Detect Genshin's white-rimmed, dark-interior circular monster tracking badge on the minimap."""
+    if minimap_bgr is None or minimap_bgr.size == 0:
+        return None
+    h, w = minimap_bgr.shape[:2]
+    cx = (w - 1) / 2.0
+    cy = (h - 1) / 2.0
+    r_half = 0.5 * min(h, w)
+    scale_lin = min(h, w) / 166.0
+    scale_area = scale_lin * scale_lin
+
+    hsv = cv2.cvtColor(minimap_bgr, cv2.COLOR_BGR2HSV)
+    white = cv2.inRange(hsv, np.array([0, 0, 195]), np.array([180, 65, 255]))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    white_closed = cv2.morphologyEx(white, cv2.MORPH_CLOSE, kernel)
+
+    ring_mask = _radial_mask(h, w, 0.22, 0.97)
+    masked = cv2.bitwise_and(white_closed, ring_mask)
+    contours, _ = cv2.findContours(masked, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    min_area = 140.0 * scale_area
+    max_area = 1200.0 * scale_area
+    min_r = 7.0 * scale_lin
+    max_r = 18.0 * scale_lin
+
+    best_score = -1.0
+    best_det: MarkerDetection | None = None
+
+    for cnt in contours:
+        area = float(cv2.contourArea(cnt))
+        if area < min_area or area > max_area:
+            continue
+        perim = float(cv2.arcLength(cnt, True))
+        if perim <= 1e-6:
+            continue
+        circularity = 4.0 * math.pi * area / (perim * perim)
+        if circularity < 0.70:
+            continue
+        (mx, my), r = cv2.minEnclosingCircle(cnt)
+        if r < min_r or r > max_r:
+            continue
+
+        inner = np.zeros((h, w), dtype=np.uint8)
+        cv2.circle(inner, (int(round(mx)), int(round(my))), max(2, int(round(r * 0.72))), 255, -1)
+        v_vals = hsv[:, :, 2][inner > 0]
+        if v_vals.size == 0:
+            continue
+        dark_ratio = float(np.mean(v_vals < 115))
+        if dark_ratio < 0.35:
+            continue
+
+        score = area * circularity * dark_ratio
+        if score > best_score:
+            best_score = score
+            dx = float(mx) - cx
+            dy = float(my) - cy
+            best_det = MarkerDetection(
+                angle_deg=vector_to_bearing_deg(dx, dy),
+                norm_dist=math.hypot(dx, dy) / max(1.0, r_half),
+                pixel_x=float(mx),
+                pixel_y=float(my),
+                area=area,
+            )
+
+    return best_det
+
+
 def detect_yellow_tracking_marker(minimap_bgr: np.ndarray) -> MarkerDetection | None:
-    """Detect the golden-yellow Adventurer Handbook tracking marker on the minimap."""
+    """Detect the golden-yellow tracking marker, falling back to circular monster portrait badge."""
     if minimap_bgr is None or minimap_bgr.size == 0:
         return None
     h, w = minimap_bgr.shape[:2]
@@ -131,7 +198,9 @@ def detect_yellow_tracking_marker(minimap_bgr: np.ndarray) -> MarkerDetection | 
                 area=area,
             )
 
-    return best_det
+    if best_det is not None:
+        return best_det
+    return detect_monster_badge_marker(minimap_bgr)
 
 
 def detect_oculus_star(minimap_bgr: np.ndarray) -> MarkerDetection | None:

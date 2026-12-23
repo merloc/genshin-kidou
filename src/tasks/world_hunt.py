@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 import cv2
 
+from src.brain.client import resize_for_vlm
 from src.brain.prompts import WORLD_HUNT_SYSTEM_PROMPT
 from src.brain.tools import WORLD_HUNT_TOOLS, ParsedToolCall
 from src.capture.screen import crop_minimap
@@ -57,6 +58,7 @@ class WorldHuntTask:
         auto_combat_on_encounter: bool = True,
         fallback_fullscreen: bool = False,
         loading_wait_sec: float = 1.5,
+        post_action_settle_sec: float = 0.65,
         log_dir: Path | None = None,
         on_event: Callable[[str], None] | None = None,
     ) -> None:
@@ -71,6 +73,7 @@ class WorldHuntTask:
         self.auto_combat_on_encounter = auto_combat_on_encounter
         self.fallback_fullscreen = fallback_fullscreen
         self.loading_wait_sec = loading_wait_sec
+        self.post_action_settle_sec = post_action_settle_sec
         self._on_event = on_event
 
         if log_dir is None:
@@ -101,7 +104,7 @@ class WorldHuntTask:
             f"当前第 {camps_cleared + 1}/{self.hunt_config.target_camps} 个营地，"
             f"本营地第 {steps_in_current_camp + 1} 步）。",
             f"战斗配队：{self.combat_profile}。",
-            f"小地图检测：{'发现黄色讨伐追踪标' if has_marker else '未检测到黄色追踪标'}；"
+            f"小地图检测：{'has_marker=True（发现讨伐追踪标，可立刻 follow_tracking_marker）' if has_marker else 'has_marker=False（未检测到追踪标）'}；"
             f"{'检测到疑似怪物红血条' if enemy_hint else '未检测到明显红血条'}。",
         ]
         if consecutive_similar >= 2:
@@ -177,8 +180,11 @@ class WorldHuntTask:
                     recent_actions=recent_actions,
                 )
 
+                vlm_frame = resize_for_vlm(
+                    img_bgr, (self.app_config.game.vlm_width, self.app_config.game.vlm_height)
+                )
                 decision = self.brain_client.decide_from_frame(
-                    frame_bgr=img_bgr,
+                    frame_bgr=vlm_frame,
                     user_instruction=instruction,
                     system_prompt=WORLD_HUNT_SYSTEM_PROMPT,
                     tools=WORLD_HUNT_TOOLS,
@@ -330,6 +336,13 @@ class WorldHuntTask:
 
                 if should_break:
                     break
+
+                if (
+                    name in ("click_ui", "press_key")
+                    and self.post_action_settle_sec > 0
+                    and not getattr(self.primitives.driver, "dry_run", False)
+                ):
+                    safety.sleep(self.post_action_settle_sec)
 
                 if steps_in_current_camp >= self.hunt_config.max_steps_per_camp:
                     stop_reason = (

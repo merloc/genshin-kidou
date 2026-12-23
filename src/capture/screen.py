@@ -137,6 +137,24 @@ def find_game_window(window_titles: Sequence[str]) -> WindowRect | None:
     )
 
 
+def focus_game_window(window_titles: Sequence[str]) -> bool:
+    """Restore and bring the Genshin Impact window to the foreground (best-effort)."""
+    if not hasattr(ctypes, "windll"):
+        return False
+    win = find_game_window(window_titles)
+    if win is None or not win.hwnd:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = wintypes.HWND(win.hwnd)
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.SetForegroundWindow(hwnd)
+        return True
+    except Exception:
+        return False
+
+
 def get_primary_monitor_rect() -> WindowRect:
     """Return primary monitor bounds as a fallback WindowRect."""
     with mss.mss() as sct:

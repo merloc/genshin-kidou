@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from src.brain.client import resize_for_vlm
 from src.brain.prompts import MATERIAL_ROUTE_SYSTEM_PROMPT
 from src.brain.tools import MATERIAL_ROUTE_TOOLS, ParsedToolCall
 from src.config import AppConfig
@@ -126,8 +127,11 @@ class MaterialRouteTask:
                 f"目标传送锚点提示={self.route.teleport_hint}。"
                 "如果已传送落地进入大世界画面，请调用 replay_route 开始回放。"
             )
+            vlm_frame = resize_for_vlm(
+                frame.target_bgr, (self.app_config.game.vlm_width, self.app_config.game.vlm_height)
+            )
             decision = self.brain_client.decide_from_frame(
-                frame_bgr=frame.target_bgr,
+                frame_bgr=vlm_frame,
                 user_instruction=instruction,
                 system_prompt=MATERIAL_ROUTE_SYSTEM_PROMPT,
                 tools=MATERIAL_ROUTE_TOOLS,
@@ -171,8 +175,11 @@ class MaterialRouteTask:
                 f"模式：卡墙脱困。刚执行 {wp.action}(seconds={wp.seconds}) 后小地图几乎未位移。"
                 "请观察前方地形，调用 1 个脱困工具（turn_camera / press_key space / move_forward）。"
             )
+            vlm_frame = resize_for_vlm(
+                post_frame.target_bgr, (self.app_config.game.vlm_width, self.app_config.game.vlm_height)
+            )
             decision = self.brain_client.decide_from_frame(
-                frame_bgr=post_frame.target_bgr,
+                frame_bgr=vlm_frame,
                 user_instruction=instruction,
                 system_prompt=MATERIAL_ROUTE_SYSTEM_PROMPT,
                 tools=MATERIAL_ROUTE_TOOLS,
@@ -194,8 +201,11 @@ class MaterialRouteTask:
                 f"模式：采集点精定位。当前目标特产是「{self.route.material}」({wp.note})。"
                 "如果画面中能看到目标特产且未捡到，请给出调整朝向或靠近采集的工具调用；否则 wait_and_observe。"
             )
+            vlm_frame = resize_for_vlm(
+                frame.target_bgr, (self.app_config.game.vlm_width, self.app_config.game.vlm_height)
+            )
             decision = self.brain_client.decide_from_frame(
-                frame_bgr=frame.target_bgr,
+                frame_bgr=vlm_frame,
                 user_instruction=instruction,
                 system_prompt=MATERIAL_ROUTE_SYSTEM_PROMPT,
                 tools=MATERIAL_ROUTE_TOOLS,

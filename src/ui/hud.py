@@ -68,7 +68,7 @@ class HudSnapshot:
 
 
 def _apply_win32_click_through(hwnd: int) -> bool:
-    """Make a Tkinter HWND click-through, topmost, and non-activating on Windows."""
+    """Make a Tkinter HWND click-through, topmost, non-activating, and hidden from capture on Windows."""
     if not hasattr(ctypes, "windll") or not hwnd:
         return False
     try:
@@ -78,6 +78,11 @@ def _apply_win32_click_through(hwnd: int) -> bool:
         style = int(get_long(hwnd, _GWL_EXSTYLE))
         new_style = style | _WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_TOPMOST | _WS_EX_NOACTIVATE
         set_long(hwnd, _GWL_EXSTYLE, new_style)
+        try:
+            # WDA_EXCLUDEFROMCAPTURE = 0x11: visible on screen, invisible to DXGI/MSS capture
+            user32.SetWindowDisplayAffinity(hwnd, 0x00000011)
+        except Exception:
+            pass
         return True
     except Exception:
         return False
