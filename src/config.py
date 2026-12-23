@@ -99,6 +99,16 @@ class WorldHuntConfig:
 
 
 @dataclass
+class HudConfig:
+    enabled_by_default: bool = False
+    alpha: float = 0.86
+    width: int = 380
+    position: str = "top_right"
+    click_reticle: bool = True
+    oculus_beep: bool = True
+
+
+@dataclass
 class AppConfig:
     active_backend: str
     backends: dict[str, BackendConfig]
@@ -110,6 +120,7 @@ class AppConfig:
     domain_farm: DomainFarmConfig = field(default_factory=DomainFarmConfig)
     navigation: NavigationConfig = field(default_factory=NavigationConfig)
     world_hunt: WorldHuntConfig = field(default_factory=WorldHuntConfig)
+    hud: HudConfig = field(default_factory=HudConfig)
 
     def get_backend(self, name: str | None = None) -> BackendConfig:
         target = name or self.active_backend
@@ -236,6 +247,16 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         save_debug_frames=bool(raw_hunt.get("save_debug_frames", True)),
     )
 
+    raw_hud = data.get("hud", {})
+    hud = HudConfig(
+        enabled_by_default=bool(raw_hud.get("enabled_by_default", False)),
+        alpha=float(raw_hud.get("alpha", 0.86)),
+        width=int(raw_hud.get("width", 380)),
+        position=str(raw_hud.get("position", "top_right")),
+        click_reticle=bool(raw_hud.get("click_reticle", True)),
+        oculus_beep=bool(raw_hud.get("oculus_beep", True)),
+    )
+
     active_backend = os.getenv("KIDOU_BACKEND", "").strip() or str(
         data.get("active_backend", "volcengine")
     )
@@ -251,6 +272,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         domain_farm=domain_farm,
         navigation=navigation,
         world_hunt=world_hunt,
+        hud=hud,
     )
 
 

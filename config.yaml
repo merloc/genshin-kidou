@@ -99,3 +99,11 @@ world_hunt:
   max_total_steps: 120
   max_cost_cny: 2.0
   save_debug_frames: true
+
+hud:
+  enabled_by_default: false
+  alpha: 0.86
+  width: 380
+  position: "top_right"   # top_right | top_left | bottom_right
+  click_reticle: true
+  oculus_beep: true

@@ -9,9 +9,17 @@ from pathlib import Path
 
 import cv2
 from rich.console import Console
+from rich.panel import Panel
 from rich.table import Table
 
-from src.brain import MILESTONE1_TOOLS, VLMBrainClient
+from src.brain import (
+    MILESTONE1_TOOLS,
+    VLMBrainClient,
+    build_synthetic_benchmark_frame,
+    probe_nvidia_gpu,
+    probe_ollama,
+    run_backend_benchmark,
+)
 from src.brain.prompts import MILESTONE1_DIAGNOSTIC_PROMPT
 from src.capture.screen import (
     ScreenCapturer,
@@ -40,6 +48,7 @@ from src.nav import (
     load_route,
 )
 from src.tasks import DomainFarmTask, MaterialRouteTask, WorldHuntTask
+from src.ui import HudEventBridge, HudOverlay
 
 console = Console()
 
@@ -82,6 +91,31 @@ def cmd_check_env(cfg: AppConfig) -> int:
             "[green]Key 就绪[/green]" if has_key else "[red]缺少 Key[/red]",
             f"model={b.resolve_model()} | env={b.api_key_env} | url={b.base_url}",
         )
+
+    gpu = probe_nvidia_gpu()
+    if gpu is not None:
+        gpu_ok, gpu_msg = gpu.assess_qwen3_vl_4b()
+        table.add_row(
+            "显卡与显存 (4070 Ti 本地评估)",
+            "[green]显存充足[/green]" if gpu_ok else "[yellow]需腾显存[/yellow]",
+            f"{gpu.name} ({gpu.free_mib}/{gpu.total_mib} MiB 空闲) — {gpu_msg}",
+        )
+    else:
+        table.add_row(
+            "显卡与显存 (4070 Ti 本地评估)",
+            "[yellow]未检测到[/yellow]",
+            "未能通过 nvidia-smi 查询 GPU 显存",
+        )
+
+    ollama_cfg = cfg.backends.get("ollama")
+    if ollama_cfg is not None:
+        ol = probe_ollama(ollama_cfg.base_url, ollama_cfg.resolve_model())
+        ol_status = (
+            "[green]已就绪[/green]"
+            if ol.target_model_ready
+            else ("[yellow]缺模型[/yellow]" if ol.service_running else "[yellow]未安装/未启动[/yellow]")
+        )
+        table.add_row("本地 Ollama 服务", ol_status, ol.install_hint)
 
     console.print(table)
     return 0
@@ -293,6 +327,7 @@ def cmd_domain_farm(
     dry_run: bool,
     fullscreen: bool,
     skip_admin_check: bool,
+    enable_hud: bool = False,
 ) -> int:
     if not dry_run and not skip_admin_check and not is_admin():
         console.print(
@@ -316,16 +351,27 @@ def cmd_domain_farm(
     safety = SafetyGuard(stop_key=cfg.control.emergency_stop_key)
     driver = WinInputDriver(safety=safety, dry_run=dry_run)
     capturer = ScreenCapturer(cfg.game)
+    rect_provider = lambda: capturer.find_window() or get_primary_monitor_rect()
     primitives = ActionPrimitives(
         driver=driver,
         control_config=cfg.control,
-        window_rect_provider=lambda: capturer.find_window() or get_primary_monitor_rect(),
+        window_rect_provider=rect_provider,
     )
     combat_runner = CombatRunner(
         driver=driver,
         primitives=primitives,
         profiles_dir=cfg.combat_profiles_path,
     )
+    hud: HudOverlay | None = None
+    if enable_hud or cfg.hud.enabled_by_default:
+        hud = HudOverlay(
+            hud_config=cfg.hud,
+            task_title="秘境刷材料",
+            backend_label=f"{backend.name}:{backend.resolve_model()}",
+            stop_key=cfg.control.emergency_stop_key,
+            window_rect_provider=rect_provider,
+        )
+    bridge = HudEventBridge(hud=hud, console_cb=lambda msg: console.print(f"  {msg}"))
     task = DomainFarmTask(
         app_config=cfg,
         farm_config=farm_cfg,
@@ -335,7 +381,7 @@ def cmd_domain_farm(
         brain_client=brain_client,
         combat_profile=target_profile,
         fallback_fullscreen=fullscreen,
-        on_event=lambda msg: console.print(f"  {msg}"),
+        on_event=bridge.handle_event,
     )
 
     safety.start_hotkey_listener()
@@ -349,9 +395,15 @@ def cmd_domain_farm(
         f"急停=[{stop_label}]"
     )
 
+    if hud is not None:
+        hud.start()
+        hud.update(mode_badge="RUNNING", progress=f"0/{farm_cfg.target_runs}")
     try:
         report = task.run()
     finally:
+        if hud is not None:
+            hud.update(mode_badge="STOPPED")
+            hud.stop()
         driver.release_all()
         safety.stop_hotkey_listener()
 
@@ -367,8 +419,6 @@ def cmd_domain_farm(
     summary.add_row("日志目录", str(report.log_dir))
     console.print(summary)
     return 0
-
-
 def cmd_test_minimap(cfg: AppConfig, fullscreen: bool, image_path: str | None) -> int:
     if image_path:
         img = cv2.imread(image_path)
@@ -422,6 +472,7 @@ def cmd_world_hunt(
     dry_run: bool,
     fullscreen: bool,
     skip_admin_check: bool,
+    enable_hud: bool = False,
 ) -> int:
     if not dry_run and not skip_admin_check and not is_admin():
         console.print(
@@ -445,21 +496,33 @@ def cmd_world_hunt(
     safety = SafetyGuard(stop_key=cfg.control.emergency_stop_key)
     driver = WinInputDriver(safety=safety, dry_run=dry_run)
     capturer = ScreenCapturer(cfg.game)
+    rect_provider = lambda: capturer.find_window() or get_primary_monitor_rect()
     primitives = ActionPrimitives(
         driver=driver,
         control_config=cfg.control,
-        window_rect_provider=lambda: capturer.find_window() or get_primary_monitor_rect(),
+        window_rect_provider=rect_provider,
     )
     combat_runner = CombatRunner(
         driver=driver, primitives=primitives, profiles_dir=cfg.combat_profiles_path
     )
+    hud: HudOverlay | None = None
+    if enable_hud or cfg.hud.enabled_by_default:
+        hud = HudOverlay(
+            hud_config=cfg.hud,
+            task_title=f"讨伐:{hunt_cfg.target_monster}",
+            backend_label=f"{backend.name}:{backend.resolve_model()}",
+            stop_key=cfg.control.emergency_stop_key,
+            window_rect_provider=rect_provider,
+        )
+    nav_bridge = HudEventBridge(hud=hud, console_cb=lambda msg: console.print(f"    [dim]{msg}[/dim]"))
+    task_bridge = HudEventBridge(hud=hud, console_cb=lambda msg: console.print(f"  {msg}"))
     navigator = TrackingNavigator(
         capturer=capturer,
         primitives=primitives,
         game_config=cfg.game,
         nav_config=cfg.navigation,
         fallback_fullscreen=fullscreen,
-        on_event=lambda msg: console.print(f"    [dim]{msg}[/dim]"),
+        on_event=nav_bridge.handle_event,
     )
     task = WorldHuntTask(
         app_config=cfg,
@@ -471,7 +534,7 @@ def cmd_world_hunt(
         brain_client=brain_client,
         combat_profile=target_profile,
         fallback_fullscreen=fullscreen,
-        on_event=lambda msg: console.print(f"  {msg}"),
+        on_event=task_bridge.handle_event,
     )
 
     safety.start_hotkey_listener()
@@ -482,9 +545,15 @@ def cmd_world_hunt(
         f"monster={hunt_cfg.target_monster} | camps={hunt_cfg.target_camps} | "
         f"backend={backend.name} | budget=¥{hunt_cfg.max_cost_cny:.2f} | 急停=[{stop_label}]"
     )
+    if hud is not None:
+        hud.start()
+        hud.update(mode_badge="NAV", progress=f"0/{hunt_cfg.target_camps}")
     try:
         report = task.run()
     finally:
+        if hud is not None:
+            hud.update(mode_badge="STOPPED")
+            hud.stop()
         driver.release_all()
         safety.stop_hotkey_listener()
 
@@ -500,8 +569,6 @@ def cmd_world_hunt(
     summary.add_row("日志目录", str(report.log_dir))
     console.print(summary)
     return 0
-
-
 def cmd_list_routes(cfg: AppConfig) -> int:
     routes = list_routes(cfg.routes_path)
     table = Table(title=f"大世界特产采集路线列表 ({cfg.routes_path})")
@@ -560,6 +627,7 @@ def cmd_run_route(
     dry_run: bool,
     fullscreen: bool,
     skip_admin_check: bool,
+    enable_hud: bool = False,
 ) -> int:
     if not dry_run and not skip_admin_check and not is_admin():
         console.print(
@@ -569,25 +637,43 @@ def cmd_run_route(
         return 1
 
     route = load_route(route_name, cfg.routes_path)
-    brain_client = VLMBrainClient(cfg.get_backend(backend_name)) if with_vlm else None
+    selected_backend = cfg.get_backend(backend_name) if with_vlm else None
+    brain_client = VLMBrainClient(selected_backend) if selected_backend is not None else None
     safety = SafetyGuard(stop_key=cfg.control.emergency_stop_key)
     driver = WinInputDriver(safety=safety, dry_run=dry_run)
     capturer = ScreenCapturer(cfg.game)
+    rect_provider = lambda: capturer.find_window() or get_primary_monitor_rect()
     primitives = ActionPrimitives(
         driver=driver,
         control_config=cfg.control,
-        window_rect_provider=lambda: capturer.find_window() or get_primary_monitor_rect(),
+        window_rect_provider=rect_provider,
     )
     combat_runner = CombatRunner(
         driver=driver, primitives=primitives, profiles_dir=cfg.combat_profiles_path
     )
+    hud: HudOverlay | None = None
+    if enable_hud or cfg.hud.enabled_by_default:
+        backend_label = (
+            f"{selected_backend.name}:{selected_backend.resolve_model()}"
+            if selected_backend is not None
+            else "离线零Token"
+        )
+        hud = HudOverlay(
+            hud_config=cfg.hud,
+            task_title=f"路线:{route.material or route.name}",
+            backend_label=backend_label,
+            stop_key=cfg.control.emergency_stop_key,
+            window_rect_provider=rect_provider,
+        )
+    nav_bridge = HudEventBridge(hud=hud, console_cb=lambda msg: console.print(f"    [dim]{msg}[/dim]"))
+    task_bridge = HudEventBridge(hud=hud, console_cb=lambda msg: console.print(f"  {msg}"))
     replayer = RouteReplayer(
         capturer=capturer,
         primitives=primitives,
         game_config=cfg.game,
         nav_config=cfg.navigation,
         fallback_fullscreen=fullscreen,
-        on_event=lambda msg: console.print(f"    [dim]{msg}[/dim]"),
+        on_event=nav_bridge.handle_event,
     )
     task = MaterialRouteTask(
         app_config=cfg,
@@ -600,7 +686,7 @@ def cmd_run_route(
         combat_profile=profile_name or cfg.combat.default_profile,
         auto_teleport=auto_teleport,
         max_cost_cny=max_cost,
-        on_event=lambda msg: console.print(f"  {msg}"),
+        on_event=task_bridge.handle_event,
     )
 
     safety.start_hotkey_listener()
@@ -611,9 +697,15 @@ def cmd_run_route(
         f"route={route.name} ({route.material}, {len(route.waypoints)} 航点) | "
         f"急停=[{cfg.control.emergency_stop_key.upper()}]"
     )
+    if hud is not None:
+        hud.start()
+        hud.update(mode_badge="NAV", progress=f"0/{len(route.waypoints)}")
     try:
         report = task.run()
     finally:
+        if hud is not None:
+            hud.update(mode_badge="STOPPED")
+            hud.stop()
         driver.release_all()
         safety.stop_hotkey_listener()
 
@@ -627,6 +719,153 @@ def cmd_run_route(
     summary.add_row("结束原因", report.stop_reason)
     summary.add_row("日志目录", str(report.log_dir))
     console.print(summary)
+    return 0
+
+
+def cmd_test_hud(
+    cfg: AppConfig,
+    duration_sec: float,
+    headless: bool,
+    fullscreen: bool,
+    no_beep: bool,
+) -> int:
+    capturer = ScreenCapturer(cfg.game)
+    rect_provider = lambda: (
+        get_primary_monitor_rect() if fullscreen else (capturer.find_window() or get_primary_monitor_rect())
+    )
+    hud_cfg = cfg.hud
+    if no_beep:
+        from dataclasses import replace
+
+        hud_cfg = replace(hud_cfg, oculus_beep=False)
+
+    safety = SafetyGuard(stop_key=cfg.control.emergency_stop_key)
+    safety.start_hotkey_listener()
+    step_sleep = max(0.05, float(duration_sec) / 4.0)
+
+    hud = HudOverlay(
+        hud_config=hud_cfg,
+        task_title="HUD 演示模式",
+        backend_label=f"{cfg.active_backend} (demo)",
+        stop_key=cfg.control.emergency_stop_key,
+        window_rect_provider=rect_provider,
+        headless=headless,
+    )
+    bridge = HudEventBridge(hud=hud, console_cb=lambda msg: console.print(f"  {msg}"))
+    mode_label = "HEADLESS" if headless else "GUI 置顶透明悬浮窗"
+    console.print(f"[bold cyan]启动 HUD 测试 ({mode_label})[/bold cyan] | 时长={duration_sec:.1f}s")
+
+    try:
+        with hud:
+            demo_events = [
+                "[航点 1/3] 追踪黄色讨伐标前进中（零 Token 中脑）",
+                "触发自动战斗: nahida_hyperbloom (12.0s)",
+                "[R1 S2] click_ui(640, 420) -> 准备点击继续挑战 (0.72s, ¥0.0018)",
+                "✨ 顺路发现疑似神瞳白星！(方位 45°, 距离比 0.62)",
+            ]
+            for ev in demo_events:
+                safety.check_or_raise()
+                bridge.handle_event(ev)
+                safety.sleep(step_sleep)
+            hud.update(mode_badge="STOPPED", last_action="HUD 演示完成")
+            snap = hud.snapshot()
+            console.print(
+                f"[green]HUD 测试完成[/green] | badge={snap.mode_badge} | "
+                f"progress={snap.progress} | vlm_calls={snap.vlm_calls} | "
+                f"cost=¥{snap.cost_cny:.4f} | alert={'有' if snap.alert_text else '无'}"
+            )
+            return 0
+    except EmergencyStopTriggered as exc:
+        console.print(f"[bold yellow]已触发急停：{exc}[/bold yellow]")
+        return 0
+    finally:
+        safety.stop_hotkey_listener()
+
+
+def cmd_benchmark_backends(
+    cfg: AppConfig,
+    backends_csv: str,
+    image_path: str | None,
+    fullscreen: bool,
+    synthetic: bool,
+    rounds: int,
+    prompt: str | None,
+) -> int:
+    backend_names = [x.strip() for x in backends_csv.split(",") if x.strip()]
+    if image_path:
+        p = Path(image_path)
+        frame_bgr = cv2.imread(str(p))
+        if frame_bgr is None:
+            raise FileNotFoundError(f"无法读取图片: {p}")
+        image_source = str(p)
+    elif synthetic:
+        frame_bgr = build_synthetic_benchmark_frame(cfg.game.target_width, cfg.game.target_height)
+        image_source = f"synthetic:{cfg.game.target_width}x{cfg.game.target_height}"
+    else:
+        capturer = ScreenCapturer(cfg.game)
+        frame = capturer.capture_game(fallback_fullscreen=fullscreen)
+        frame_bgr = frame.target_bgr
+        image_source = f"capture:{frame.backend_used}"
+
+    console.print(
+        f"[bold cyan]开始多后端 VLM 基准对比[/bold cyan] | "
+        f"backends={backend_names} | rounds={rounds} | source={image_source}"
+    )
+    report = run_backend_benchmark(
+        cfg=cfg,
+        frame_bgr=frame_bgr,
+        backend_names=backend_names,
+        rounds=rounds,
+        prompt=prompt,
+        image_source=image_source,
+    )
+
+    table = Table(title="多后端性能与成本对比 (Milestone 4)")
+    table.add_column("后端", style="cyan")
+    table.add_column("模型")
+    table.add_column("状态", style="bold")
+    table.add_column("平均延迟", justify="right")
+    table.add_column("Tool 有效率", justify="right")
+    table.add_column("首工具")
+    table.add_column("100次费用", justify="right")
+    table.add_column("1h估算(300次)", justify="right")
+    table.add_column("备注")
+
+    for r in report.rows:
+        st = (
+            "[green]OK[/green]"
+            if r.status == "ok"
+            else ("[yellow]SKIP[/yellow]" if r.status == "skipped" else "[red]ERR[/red]")
+        )
+        table.add_row(
+            r.backend_name,
+            r.model,
+            st,
+            f"{r.avg_latency_sec:.2f}s" if r.status == "ok" else "-",
+            f"{r.tool_valid_rate * 100:.0f}%" if r.status == "ok" else "-",
+            r.first_tool or "-",
+            f"¥{r.est_cost_100_calls_cny:.3f}" if r.status == "ok" else "-",
+            f"¥{r.est_cost_per_hour_cny:.2f}" if r.status == "ok" else "-",
+            r.note,
+        )
+    console.print(table)
+
+    gpu_line = "GPU: 未检测到 nvidia-smi"
+    if report.gpu is not None:
+        ok, msg = report.gpu.assess_qwen3_vl_4b()
+        gpu_line = (
+            f"GPU: {report.gpu.name} ({report.gpu.free_mib}/{report.gpu.total_mib} MiB 空闲) | "
+            f"{'可行' if ok else '注意'} — {msg}"
+        )
+    ol = report.ollama
+    ollama_line = (
+        f"Ollama: CLI={'有' if ol.cli_installed else '无'} | "
+        f"服务={'运行中' if ol.service_running else '未启动'} | "
+        f"模型 {ol.target_model}={'就绪' if ol.target_model_ready else '未就绪'}\n"
+        f"建议: {ol.install_hint}\n"
+        f"报告已保存: {report.report_dir}"
+    )
+    console.print(Panel(f"{gpu_line}\n{ollama_line}", title="RTX 4070 Ti 本地部署就绪诊断"))
     return 0
 
 
@@ -672,6 +911,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_farm.add_argument("--dry-run", action="store_true", help="仅演练不发送真实键鼠")
     p_farm.add_argument("--fullscreen", action="store_true", help="未启动原神时回退截取主屏幕")
     p_farm.add_argument("--skip-admin-check", action="store_true", help="跳过管理员权限拦截")
+    p_farm.add_argument("--hud", action="store_true", help="启用置顶透明 HUD 悬浮窗")
 
     p_mm = sub.add_parser("test-minimap", help="测试左上角小地图朝向、黄色追踪标与神瞳白星检测")
     p_mm.add_argument("--fullscreen", action="store_true", help="未启动原神时回退截取主屏幕")
@@ -686,6 +926,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hunt.add_argument("--dry-run", action="store_true", help="仅演练不发送真实键鼠")
     p_hunt.add_argument("--fullscreen", action="store_true", help="未启动原神时回退截取主屏幕")
     p_hunt.add_argument("--skip-admin-check", action="store_true", help="跳过管理员权限拦截")
+    p_hunt.add_argument("--hud", action="store_true", help="启用置顶透明 HUD 悬浮窗")
 
     sub.add_parser("list-routes", help="列出 routes/ 下所有特产采集路线")
 
@@ -706,6 +947,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_run_r.add_argument("--dry-run", action="store_true", help="仅演练不发送真实键鼠")
     p_run_r.add_argument("--fullscreen", action="store_true", help="未启动原神时回退截取主屏幕")
     p_run_r.add_argument("--skip-admin-check", action="store_true", help="跳过管理员权限拦截")
+    p_run_r.add_argument("--hud", action="store_true", help="启用置顶透明 HUD 悬浮窗")
+
+    p_hud = sub.add_parser("test-hud", help="演示并验证置顶透明 HUD 悬浮窗与神瞳/点击准星提示")
+    p_hud.add_argument("--duration", type=float, default=3.0, help="演示持续秒数（默认 3.0）")
+    p_hud.add_argument("--headless", action="store_true", help="无界面模式运行（用于自动化冒烟测试）")
+    p_hud.add_argument("--fullscreen", action="store_true", help="按主屏幕尺寸定位悬浮窗")
+    p_hud.add_argument("--no-beep", action="store_true", help="关闭神瞳提示音")
+
+    p_bench = sub.add_parser("benchmark-backends", help="同画面对比火山方舟 / OpenCode / 本地 Ollama 延迟、成本与 4070 Ti 就绪状态")
+    p_bench.add_argument("--backends", default="volcengine,opencode,ollama", help="逗号分隔的后端列表")
+    p_bench.add_argument("--image", default=None, help="指定本地测试图片")
+    p_bench.add_argument("--fullscreen", action="store_true", help="未启动原神时回退截取主屏幕")
+    p_bench.add_argument("--synthetic", action="store_true", help="使用内置合成原神 UI 画面测试（无需开游戏）")
+    p_bench.add_argument("--rounds", type=int, default=1, help="每个后端重复请求次数（默认 1）")
+    p_bench.add_argument("--prompt", default=None, help="自定义测试指令")
 
     return parser
 
@@ -750,6 +1006,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             fullscreen=args.fullscreen,
             skip_admin_check=args.skip_admin_check,
+            enable_hud=args.hud,
         )
     if args.command == "test-minimap":
         return cmd_test_minimap(cfg, fullscreen=args.fullscreen, image_path=args.image)
@@ -764,6 +1021,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             fullscreen=args.fullscreen,
             skip_admin_check=args.skip_admin_check,
+            enable_hud=args.hud,
         )
     if args.command == "list-routes":
         return cmd_list_routes(cfg)
@@ -788,6 +1046,25 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             fullscreen=args.fullscreen,
             skip_admin_check=args.skip_admin_check,
+            enable_hud=args.hud,
+        )
+    if args.command == "test-hud":
+        return cmd_test_hud(
+            cfg,
+            duration_sec=args.duration,
+            headless=args.headless,
+            fullscreen=args.fullscreen,
+            no_beep=args.no_beep,
+        )
+    if args.command == "benchmark-backends":
+        return cmd_benchmark_backends(
+            cfg,
+            backends_csv=args.backends,
+            image_path=args.image,
+            fullscreen=args.fullscreen,
+            synthetic=args.synthetic,
+            rounds=args.rounds,
+            prompt=args.prompt,
         )
     return 0
 

@@ -213,8 +213,11 @@ f:\codex cli\genshin\
 │   │   └── profiles/           # 配队连招 YAML（default.yaml 等）
 │   ├── brain/
 │   │   ├── client.py           # 统一 OpenAI 兼容客户端（火山 / OpenCode / Ollama 秒切）
+│   │   ├── benchmark.py        # 4070 Ti 显存/Ollama 就绪检测与多后端同画面延迟成本对比
 │   │   ├── tools.py            # Tool Calling 定义与执行分发
 │   │   └── prompts.py          # 秘境 / 冒险之证讨伐 / 特产采摘 / 脱困 System Prompt
+│   ├── ui/
+│   │   └── hud.py              # 类 Skydive 置顶透明点击穿透 HUD 悬浮窗 + 点击准星 + 神瞳提醒
 │   └── tasks/
 │       ├── domain_farm.py      # P0-1：自动刷秘境清体力
 │       ├── world_hunt.py       # P0-2a：冒险之证讨伐追踪刷丘丘人等怪物材料 + 顺手开箱
@@ -245,6 +248,8 @@ f:\codex cli\genshin\
 - [x] 实现 **2b 刷清心等特产**（`src/nav/recorder.py`, `src/tasks/material_route.py`, `routes/qingxin_sample.json`）：`record-route` 路线录制器 + 默认零 Token 回放 / `--with-vlm` AI 护航脱困与视觉采集精定位。
 - [x] 新增 CLI 命令 `test-minimap`、`world-hunt`、`list-routes`、`record-route`、`run-route` 与单元测试 `tests/test_milestone3.py`（全套 `24 passed`，含 Milestone 1 & 2 回归测试）。
 
-### Milestone 4：体验加餐（可选）
-- [ ] 实测 4070 Ti 本地 `Ollama + qwen3-vl:4b` 与火山方舟的同场景对比。
-- [ ] 加入半透明置顶 HUD 悬浮窗（类 Skydive 思考可视化）+ 小地图神瞳白星顺路提醒。
+### Milestone 4：体验加餐（置顶透明 HUD 悬浮窗 + 4070 Ti 本地与云端对比工具）✅ 已完成（2026-12-23）
+- [x] 实现类 Skydive 置顶透明点击穿透 HUD 悬浮窗（`src/ui/hud.py`）：线程安全队列刷新、模式徽章（`NAV`/`COMBAT`/`VLM`/`ALERT`/`STOPPED`）、实时进度与累计费用（`¥`）、`0~1000` 点击准星提示、小地图神瞳白星/开箱高亮横幅与可选提示音；支持 `--hud` 无缝接入 `domain-farm` / `world-hunt` / `run-route` 与 `test-hud` 演示命令。
+- [x] 实现 RTX 4070 Ti 显存/Ollama 就绪检测与多后端同画面对比基准工具（`src/brain/benchmark.py`）：`check-env` 增加 GPU 与 Ollama 状态诊断；新增 `benchmark-backends` 命令，输出延迟、Tool Call 有效率、Token/百次与每小时估算费用表，并导出 `report.json` 与 `report.md`（未安装 Ollama 或缺 Key 自动跳过并给出指引）。
+- [x] 新增单元测试 `tests/test_milestone4.py`（全套 `30 passed`，含 Milestone 1–3 回归测试）。
+  - *注：待用户填入 `.env` Key 并启动原神窗口（或安装 Ollama 拉取 `qwen3-vl:4b`）后，可直接执行 `benchmark-backends` 获取实机对比数据。*

@@ -49,6 +49,14 @@ Copy-Item .env.example .env
 .\.venv\Scripts\python.exe -m src.main list-routes
 .\.venv\Scripts\python.exe -m src.main record-route --name qingxin_1 --material 清心 --teleport-hint "庆云顶锚点"
 .\.venv\Scripts\python.exe -m src.main run-route --route qingxin_sample --dry-run --fullscreen
+
+# 12. 置顶透明 HUD 悬浮窗演示（任意任务命令也可追加 --hud 开启类 Skydive 思考悬浮窗）
+.\.venv\Scripts\python.exe -m src.main test-hud --duration 3.0
+.\.venv\Scripts\python.exe -m src.main test-hud --headless --duration 0.4 --no-beep
+
+# 13. 多后端同画面基准对比 & 4070 Ti 本地 Ollama 就绪诊断（输出 report.json / report.md 至 logs/）
+.\.venv\Scripts\python.exe -m src.main benchmark-backends --synthetic
+.\.venv\Scripts\python.exe -m src.main benchmark-backends --backends volcengine,opencode,ollama --fullscreen --rounds 2
 ```
 
 ## 状态
@@ -56,4 +64,4 @@ Copy-Item .env.example .env
 - [x] **Milestone 1**：`dxcam` 截屏 + 管理员 `SendInput` 硬件扫描码驱动 + `F12` 急停 + 统一 VLM 接入层与 CLI 自检
 - [x] **Milestone 2**：P0-1 秘境自动刷材料闭环（本地战斗小脑 + 3 套配队 + 跳过加载帧 + 预算熔断 + 费用账单）
 - [x] **Milestone 3**：P0-2 大世界讨伐追踪 + 特产路线录制与 AI 护航回放（小地图中脑导航 + 神瞳白星顺路提醒 + 战后顺手开箱）
-- [ ] **Milestone 4**：本地 4070 Ti 对比实测 + 置顶透明 HUD 悬浮窗
+- [x] **Milestone 4**：本地 4070 Ti 显存/Ollama 就绪诊断与多后端对比基准工具 + 置顶透明点击穿透 HUD 悬浮窗（`--hud` / `test-hud` / `benchmark-backends`）
