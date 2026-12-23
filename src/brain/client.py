@@ -165,3 +165,51 @@ class VLMBrainClient:
             image_bytes=img_bytes,
             used_json_fallback=used_fallback,
         )
+
+    def read_text_from_crop(
+        self,
+        crop_bgr: np.ndarray,
+        prompt: str = "直接输出图片中的中文名称，不要解释。",
+        jpeg_quality: int = 85,
+    ) -> tuple[str, float]:
+        """Fast plain-text OCR on a small cropped UI region (no tool calling)."""
+        b64_img, _ = encode_jpeg_base64(crop_bgr, quality=jpeg_quality)
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"},
+                    },
+                ],
+            }
+        ]
+        call_kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": 512,
+            "temperature": 0.0,
+        }
+        if self.backend.thinking:
+            call_kwargs["extra_body"] = {"thinking": {"type": self.backend.thinking}}
+
+        t0 = time.perf_counter()
+        try:
+            resp = self.client.chat.completions.create(**call_kwargs)
+        except Exception as exc:
+            msg_low = str(exc).lower()
+            if "extra_body" in call_kwargs and any(k in msg_low for k in ("thinking", "extra_body")):
+                clean = {k: v for k, v in call_kwargs.items() if k != "extra_body"}
+                resp = self.client.chat.completions.create(**clean)
+            else:
+                raise
+        latency = time.perf_counter() - t0
+        msg = resp.choices[0].message
+        text = (msg.content or "").strip() if isinstance(msg.content, str) else ""
+        usage = getattr(resp, "usage", None)
+        p_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
+        c_tok = int(getattr(usage, "completion_tokens", 0) or 0)
+        rec = self.cost_tracker.record(p_tok, c_tok, latency)
+        return text, rec.latency_sec

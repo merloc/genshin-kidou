@@ -545,6 +545,7 @@ class HudOverlay:
                     root.destroy()
                 except Exception:
                     pass
+                root = None
 
 
 class HudEventBridge:

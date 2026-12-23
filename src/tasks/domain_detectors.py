@@ -51,22 +51,22 @@ def has_enemy_hp_hint(frame_bgr: np.ndarray) -> bool:
         return False
 
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    # Red wraps around H=0 and H=180 in OpenCV HSV
-    mask1 = cv2.inRange(hsv, (0, 150, 140), (8, 255, 255))
-    mask2 = cv2.inRange(hsv, (170, 150, 140), (180, 255, 255))
+    # Real Genshin enemy HP bars are saturated crimson-red (not orange-red maple leaves)
+    mask1 = cv2.inRange(hsv, (0, 180, 175), (4, 255, 255))
+    mask2 = cv2.inRange(hsv, (175, 180, 175), (180, 255, 255))
     red_mask = cv2.bitwise_or(mask1, mask2)
 
     contours, _ = cv2.findContours(red_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     for cnt in contours:
         area = float(cv2.contourArea(cnt))
-        if area < 60.0:
+        if area < 70.0:
             continue
         _, _, bw, bh = cv2.boundingRect(cnt)
-        if bw < 24 or bh < 3 or bh > 18:
+        if bw < 28 or bh < 3 or bh > 14:
             continue
-        if (bw / float(bh)) < 3.0:
+        if (bw / float(bh)) < 4.5:
             continue
         fill_ratio = area / float(bw * bh)
-        if fill_ratio >= 0.55:
+        if fill_ratio >= 0.72:
             return True
     return False

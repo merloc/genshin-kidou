@@ -15,6 +15,7 @@ from src.nav.minimap import (
     minimap_displacement_score,
     shortest_angle_diff,
 )
+from src.nav.screen_state import count_dead_party_members, is_gliding_or_climbing
 from src.tasks.domain_detectors import has_enemy_hp_hint, is_loading_screen
 
 
@@ -57,6 +58,7 @@ class TrackingNavigator:
         max_seconds: float = 25.0,
         sprint: bool = True,
         stop_on_enemy: bool = True,
+        initial_dead_count: int = 0,
     ) -> TrackingResult:
         safety = self.primitives.driver.safety
         t0 = time.perf_counter()
@@ -77,6 +79,23 @@ class TrackingNavigator:
             if is_loading_screen(img):
                 safety.sleep(0.5)
                 continue
+
+            dead_now = count_dead_party_members(img)
+            if dead_now > initial_dead_count:
+                elapsed = time.perf_counter() - t0
+                note = f"检测到队伍阵亡 ({dead_now} 人)，立刻中止当前路线"
+                self._emit(note)
+                return TrackingResult(
+                    status="party_member_died",
+                    elapsed_sec=elapsed,
+                    steps_taken=steps_taken,
+                    last_marker_dist=last_dist,
+                    oculus_detected=oculus_seen,
+                    enemy_detected=False,
+                    note=note,
+                )
+
+            gliding = is_gliding_or_climbing(img)
 
             if stop_on_enemy and has_enemy_hp_hint(img):
                 elapsed = time.perf_counter() - t0
@@ -150,7 +169,7 @@ class TrackingNavigator:
                 disp = minimap_displacement_score(prev_mm, mm)
                 if disp < self.nav_config.stuck_threshold:
                     stuck_strikes += 1
-                    if stuck_strikes == 1:
+                    if stuck_strikes == 1 and not gliding:
                         self._emit(f"小地图位移偏小 (disp={disp:.2f})，尝试跳跃脱障")
                         self.primitives.press_key("space", count=1)
                     elif stuck_strikes >= self.nav_config.stuck_max_strikes:
@@ -174,7 +193,7 @@ class TrackingNavigator:
             if remaining <= 0:
                 break
             walk_sec = min(self.nav_config.step_walk_sec, max(0.1, remaining))
-            self.primitives.move_forward(walk_sec, sprint=sprint, spam_f=False)
+            self.primitives.move_forward(walk_sec, sprint=(sprint and not gliding), spam_f=False)
             steps_taken += 1
 
         elapsed = time.perf_counter() - t0

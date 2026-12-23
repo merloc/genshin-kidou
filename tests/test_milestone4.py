@@ -328,7 +328,14 @@ def test_world_hunt_hybrid_five_camps_fast_path(tmp_path: Path) -> None:
 
     def _make_ow(with_badge: bool) -> np.ndarray:
         img = np.full((720, 1280, 3), (55, 70, 55), dtype=np.uint8)
-        img[672:684, 540:740] = (50, 220, 120)  # green HP bar
+        img[672:684, 540:740] = (50, 220, 120)  # green active HP bar
+        # Draw 3 alive off-field party mini HP bars so death guard sees a full living party
+        for y1r, y2r in ((0.270, 0.282), (0.358, 0.370), (0.445, 0.457)):
+            img[int(720 * y1r) : int(720 * y2r), int(1280 * 0.875) : int(1280 * 0.912)] = (
+                60,
+                210,
+                110,
+            )
         if with_badge:
             # Draw white-rimmed dark monster badge inside minimap ROI
             cv2.circle(img, (75, 92), 11, (245, 245, 245), -1)
@@ -433,6 +440,25 @@ def test_world_hunt_hybrid_five_camps_fast_path(tmp_path: Path) -> None:
     assert report.vlm_calls == 1
     assert report.combat_runs == 5
     assert report.nav_runs == 5
+
+
+def test_count_dead_party_members_synthetic() -> None:
+    import numpy as np
+
+    from src.nav.screen_state import count_dead_party_members
+
+    def _ow_with_alive(n_off_field: int) -> np.ndarray:
+        img = np.full((720, 1280, 3), (55, 65, 55), dtype=np.uint8)
+        img[672:684, 540:740] = (50, 220, 120)  # bottom-center active HP bar
+        bands = [(0.270, 0.282), (0.358, 0.370), (0.445, 0.457)]
+        for i in range(n_off_field):
+            y1, y2 = int(720 * bands[i][0]), int(720 * bands[i][1])
+            img[y1:y2, int(1280 * 0.875) : int(1280 * 0.912)] = (60, 210, 110)
+        return img
+
+    assert count_dead_party_members(_ow_with_alive(3)) == 0
+    assert count_dead_party_members(_ow_with_alive(2)) == 1
+    assert count_dead_party_members(_ow_with_alive(1)) == 2
 
 
 def test_ollama_base_url_follows_env_and_default(monkeypatch) -> None:

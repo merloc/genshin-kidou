@@ -113,17 +113,238 @@ def find_nearest_teleport_to_monster(
     if not monsters or not waypoints:
         return None
 
-    # Prefer the monster nearest to screen center if one is reasonably centered (<= 140 norm units)
-    center_monsters = [m for m in monsters if math.hypot(m[0] - 500, m[1] - 500) <= 140.0]
-    if center_monsters:
-        target_m = center_monsters[0]
-        return min(waypoints, key=lambda wp: math.hypot(wp[0] - target_m[0], wp[1] - target_m[1]))
+    # Prefer the monster nearest to screen center ONLY before any waypoint has failed
+    if not exclude_norm_points:
+        center_monsters = [m for m in monsters if math.hypot(m[0] - 500, m[1] - 500) <= 140.0]
+        if center_monsters:
+            target_m = center_monsters[0]
+            return min(waypoints, key=lambda wp: math.hypot(wp[0] - target_m[0], wp[1] - target_m[1]))
 
     best_pair = min(
         ((math.hypot(wp[0] - m[0], wp[1] - m[1]), wp) for m in monsters for wp in waypoints),
         key=lambda t: t[0],
     )
     return best_pair[1]
+
+
+def count_dead_party_members(frame_bgr: np.ndarray) -> int:
+    """Estimate number of dead party members on an overworld frame via right-side mini HP bars."""
+    if frame_bgr is None or frame_bgr.size == 0:
+        return 0
+    h, w = frame_bgr.shape[:2]
+    # Only meaningful when bottom-center active character HP bar is visible
+    hp_strip = frame_bgr[int(h * 0.932) : int(h * 0.952), int(w * 0.42) : int(w * 0.58)]
+    if hp_strip.size == 0:
+        return 0
+    hp_hsv = cv2.cvtColor(hp_strip, cv2.COLOR_BGR2HSV)
+    green_hp = float(
+        np.mean(
+            (hp_hsv[:, :, 0] >= 30)
+            & (hp_hsv[:, :, 0] <= 65)
+            & (hp_hsv[:, :, 1] > 100)
+            & (hp_hsv[:, :, 2] > 130)
+        )
+    )
+    if green_hp <= 0.15:
+        return 0
+
+    scale_area = (w / 1280.0) * (h / 720.0)
+    min_green_px = max(12, int(round(40 * scale_area)))
+    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    bands = [(0.265, 0.295), (0.352, 0.382), (0.438, 0.468), (0.524, 0.554)]
+    alive_off_field = 0
+    for y1, y2 in bands:
+        roi = hsv[int(h * y1) : int(h * y2), int(w * 0.870) : int(w * 0.918)]
+        if roi.size == 0:
+            continue
+        g = int(
+            np.sum(
+                (roi[:, :, 0] >= 32)
+                & (roi[:, :, 0] <= 70)
+                & (roi[:, :, 1] >= 80)
+                & (roi[:, :, 2] >= 120)
+            )
+        )
+        if g >= min_green_px:
+            alive_off_field += 1
+    return max(0, 3 - alive_off_field)
+
+
+def is_gliding_or_climbing(frame_bgr: np.ndarray) -> bool:
+    """Detect active stamina wheel or bottom-right Space prompt while gliding/climbing."""
+    if frame_bgr is None or frame_bgr.size == 0:
+        return False
+    h, w = frame_bgr.shape[:2]
+    scale_area = (w / 1280.0) * (h / 720.0)
+    stamina_roi = frame_bgr[int(h * 0.40) : int(h * 0.62), int(w * 0.54) : int(w * 0.60)]
+    if stamina_roi.size > 0:
+        shsv = cv2.cvtColor(stamina_roi, cv2.COLOR_BGR2HSV)
+        warm_px = int(
+            np.sum(
+                (shsv[:, :, 0] >= 10)
+                & (shsv[:, :, 0] <= 32)
+                & (shsv[:, :, 1] >= 150)
+                & (shsv[:, :, 2] >= 150)
+            )
+        )
+        if warm_px >= max(15, int(round(35 * scale_area))):
+            return True
+    return False
+
+
+def crop_handbook_title(frame_bgr: np.ndarray) -> np.ndarray:
+    """Crop the right-page monster title text in the Adventurer Handbook."""
+    h, w = frame_bgr.shape[:2]
+    return frame_bgr[int(h * 0.23) : int(h * 0.285), int(w * 0.535) : int(w * 0.74)].copy()
+
+
+def is_handbook_stop_tracking_button(frame_bgr: np.ndarray) -> bool:
+    """Return True if the bottom-right Handbook button reads '停止追踪' (4 chars) vs '追踪' (2 chars)."""
+    if frame_bgr is None or frame_bgr.size == 0:
+        return False
+    h, w = frame_bgr.shape[:2]
+    roi = frame_bgr[int(h * 0.762) : int(h * 0.798), int(w * 0.705) : int(w * 0.815)]
+    if roi.size == 0:
+        return False
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    cols = np.where(gray.max(axis=0) > 190)[0]
+    if len(cols) == 0:
+        return False
+    span = float(cols[-1] - cols[0]) * (1280.0 / max(1.0, float(w)))
+    return span >= 54.0
+
+
+def match_handbook_monster_template(
+    frame_bgr: np.ndarray,
+    template_bgr: np.ndarray,
+    threshold: float = 0.80,
+) -> tuple[int, int] | None:
+    """Locate a cached monster portrait template inside the left Handbook list pane (0..1000 norm coords)."""
+    if frame_bgr is None or frame_bgr.size == 0 or template_bgr is None or template_bgr.size == 0:
+        return None
+    h, w = frame_bgr.shape[:2]
+    x1, x2 = int(w * 0.20), int(w * 0.50)
+    y1, y2 = int(h * 0.22), int(h * 0.84)
+    roi = frame_bgr[y1:y2, x1:x2]
+    if roi.shape[0] < template_bgr.shape[0] or roi.shape[1] < template_bgr.shape[1]:
+        return None
+    res = cv2.matchTemplate(roi, template_bgr, cv2.TM_CCOEFF_NORMED)
+    _, max_val, _, max_loc = cv2.minMaxLoc(res)
+    if max_val < threshold:
+        return None
+    cx = x1 + max_loc[0] + template_bgr.shape[1] / 2.0
+    cy = y1 + max_loc[1] + template_bgr.shape[0] / 2.0
+    return int(round((cx / w) * 1000.0)), int(round((cy / h) * 1000.0))
+
+
+def crop_handbook_slot_template(
+    frame_bgr: np.ndarray,
+    norm_x: int,
+    norm_y: int,
+) -> np.ndarray | None:
+    """Crop a 68x68 (scaled by height/720) portrait patch centered at normalized (norm_x, norm_y)."""
+    if frame_bgr is None or frame_bgr.size == 0:
+        return None
+    h, w = frame_bgr.shape[:2]
+    half = max(16, int(round(34 * h / 720.0)))
+    cx = int(round((norm_x / 1000.0) * w))
+    cy = int(round((norm_y / 1000.0) * h))
+    x1, x2 = max(0, cx - half), min(w, cx + half)
+    y1, y2 = max(0, cy - half), min(h, cy + half)
+    if x2 - x1 < half or y2 - y1 < half:
+        return None
+    return frame_bgr[y1:y2, x1:x2].copy()
+
+
+def is_handbook_hunt_tab_active(frame_bgr: np.ndarray) -> bool:
+    """Return True if the '讨伐' (Enemies) tab on the left of the Adventurer Handbook is active."""
+    if frame_bgr is None or frame_bgr.size == 0:
+        return True
+    h, w = frame_bgr.shape[:2]
+    tab = frame_bgr[int(h * 0.465) : int(h * 0.52), int(w * 0.12) : int(w * 0.175)]
+    if tab.size == 0:
+        return True
+    thsv = cv2.cvtColor(tab, cv2.COLOR_BGR2HSV)
+    mean_s = float(thsv[:, :, 1].mean())
+    mean_v = float(thsv[:, :, 2].mean())
+    return mean_v >= 180.0 and mean_s <= 60.0
+
+
+def detect_handbook_monster_slots(frame_bgr: np.ndarray) -> list[tuple[int, int]]:
+    """Detect visible 3-column monster portrait centers (0..1000 norm coords) in Handbook 讨伐 tab."""
+    default_slots = [(nx, ny) for ny in (351, 510, 656) for nx in (260, 355, 452)]
+    if frame_bgr is None or frame_bgr.size == 0:
+        return default_slots
+    h, w = frame_bgr.shape[:2]
+    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+
+    x_center = int(round(0.260 * w))
+    x1 = max(0, x_center - 9)
+    x2 = min(w, x_center + 9)
+    y1 = int(round(0.24 * h))
+    y2 = int(round(0.82 * h))
+    col1 = hsv[y1:y2, x1:x2]
+    if col1.size == 0:
+        return default_slots
+
+    row_green = np.mean(
+        (col1[:, :, 0] >= 35)
+        & (col1[:, :, 0] <= 75)
+        & (col1[:, :, 1] >= 40)
+        & (col1[:, :, 2] <= 180),
+        axis=1,
+    )
+    ys = np.where(row_green > 0.45)[0] + y1
+    pill_ys: list[int] = []
+    if len(ys):
+        start = int(ys[0])
+        prev = int(ys[0])
+        for y in ys[1:]:
+            yi = int(y)
+            if yi > prev + 4:
+                if prev - start >= 6:
+                    pill_ys.append((start + prev) // 2)
+                start = yi
+            prev = yi
+        if prev - start >= 6:
+            pill_ys.append((start + prev) // 2)
+
+    offset_y = int(round(48 * h / 720.0))
+    slots: list[tuple[int, int]] = []
+    for py_pill in pill_ys:
+        py = py_pill - offset_y
+        if py < int(h * 0.25) or py > int(h * 0.78):
+            continue
+        ny = int(round((py / h) * 1000.0))
+        for nx in (260, 355, 452):
+            slots.append((nx, ny))
+
+    return slots if len(slots) >= 3 else default_slots
+
+
+def annotate_handbook_slots(
+    frame_bgr: np.ndarray,
+    slots: list[tuple[int, int]],
+) -> np.ndarray:
+    """Draw high-contrast numbered Set-of-Marks badges (1..N) onto a copy of the Handbook frame."""
+    canvas = frame_bgr.copy()
+    h, w = canvas.shape[:2]
+    r_badge = max(12, int(round(16 * min(h, w) / 720.0)))
+    shift = max(18, int(round(28 * min(h, w) / 720.0)))
+    for idx, (nx, ny) in enumerate(slots, start=1):
+        px = int(round((nx / 1000.0) * w)) - shift
+        py = int(round((ny / 1000.0) * h)) - shift
+        px = max(r_badge + 2, min(w - r_badge - 2, px))
+        py = max(r_badge + 2, min(h - r_badge - 2, py))
+        cv2.circle(canvas, (px, py), r_badge, (0, 0, 230), -1)
+        cv2.circle(canvas, (px, py), r_badge, (255, 255, 255), 2)
+        text = str(idx)
+        tx = px - (6 if len(text) == 1 else 11)
+        ty = py + 7
+        cv2.putText(
+            canvas, text, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA
+        )
+    return canvas
 
 
 def classify_hunt_screen(frame_bgr: np.ndarray) -> str:
@@ -146,7 +367,22 @@ def classify_hunt_screen(frame_bgr: np.ndarray) -> str:
         if cream_ratio > 0.45 and btn_ratio > 0.55:
             return "map_teleport_popup"
 
-    # 2. Adventurer Handbook screen
+    # 2a. Adventurer Handbook — ALL tabs (top-right teal [X] close button + large cream interior)
+    x_btn = frame_bgr[int(h * 0.21) : int(h * 0.26), int(w * 0.852) : int(w * 0.888)]
+    book_area = frame_bgr[int(h * 0.20) : int(h * 0.80), int(w * 0.20) : int(w * 0.82)]
+    if x_btn.size > 0 and book_area.size > 0:
+        xhsv = cv2.cvtColor(x_btn, cv2.COLOR_BGR2HSV)
+        xh, xs, xv = (
+            float(xhsv[:, :, 0].mean()),
+            float(xhsv[:, :, 1].mean()),
+            float(xhsv[:, :, 2].mean()),
+        )
+        bhsv = cv2.cvtColor(book_area, cv2.COLOR_BGR2HSV)
+        book_cream = float(np.mean((bhsv[:, :, 1] < 50) & (bhsv[:, :, 2] > 195)))
+        if 80.0 <= xh <= 112.0 and 45.0 <= xs <= 130.0 and 65.0 <= xv <= 145.0 and book_cream > 0.55:
+            return "handbook"
+
+    # 2b. Adventurer Handbook fallback (synthetic tests: cream right page + dark bottom button)
     hb_page = frame_bgr[int(h * 0.22) : int(h * 0.72), int(w * 0.54) : int(w * 0.82)]
     hb_btn = frame_bgr[int(h * 0.755) : int(h * 0.805), int(w * 0.70) : int(w * 0.81)]
     if hb_page.size > 0 and hb_btn.size > 0:

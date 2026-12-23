@@ -82,7 +82,10 @@ def detect_player_heading(minimap_bgr: np.ndarray) -> float | None:
 
 
 def detect_monster_badge_marker(minimap_bgr: np.ndarray) -> MarkerDetection | None:
-    """Detect Genshin's white-rimmed, dark-interior circular monster tracking badge on the minimap."""
+    """Detect Genshin's white-rimmed, dark-navy circular monster tracking badge on the minimap.
+
+    Handles both normal circular badges and badges bearing the white elevation arrow (▲/▼).
+    """
     if minimap_bgr is None or minimap_bgr.size == 0:
         return None
     h, w = minimap_bgr.shape[:2]
@@ -93,11 +96,60 @@ def detect_monster_badge_marker(minimap_bgr: np.ndarray) -> MarkerDetection | No
     scale_area = scale_lin * scale_lin
 
     hsv = cv2.cvtColor(minimap_bgr, cv2.COLOR_BGR2HSV)
-    # Dilate bright low-saturation ring slightly to bridge 1px anti-aliasing gaps
-    white = cv2.inRange(hsv, np.array([0, 0, 175]), np.array([180, 75, 255]))
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    white_bridged = cv2.dilate(white, kernel, iterations=1)
+    k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    yy, xx = np.ogrid[:h, :w]
 
+    # Pass 1: dark-navy disc interior + white outer rim (immune to ▲/▼ arrows and touching cliffs)
+    dark_navy = cv2.inRange(hsv, np.array([85, 5, 15]), np.array([165, 165, 125]))
+    dark_closed = cv2.morphologyEx(dark_navy, cv2.MORPH_CLOSE, k3)
+    ring_inner = _radial_mask(h, w, 0.22, 0.94)
+    dn_contours, _ = cv2.findContours(
+        cv2.bitwise_and(dark_closed, ring_inner), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
+    white_px = (hsv[:, :, 1] <= 80) & (hsv[:, :, 2] >= 175)
+
+    best_score = -1.0
+    best_det: MarkerDetection | None = None
+
+    for cnt in dn_contours:
+        area = float(cv2.contourArea(cnt))
+        if area < 110.0 * scale_area or area > 420.0 * scale_area:
+            continue
+        perim = float(cv2.arcLength(cnt, True))
+        if perim <= 1e-6:
+            continue
+        circularity = 4.0 * math.pi * area / (perim * perim)
+        if circularity < 0.65:
+            continue
+        (mx, my), r = cv2.minEnclosingCircle(cnt)
+        if r < 6.5 * scale_lin or r > 13.0 * scale_lin:
+            continue
+        d = np.sqrt((xx - mx) ** 2 + (yy - my) ** 2)
+        rim = (d >= r - 0.5) & (d <= r + 2.2 * scale_lin)
+        if int(rim.sum()) < 14:
+            continue
+        rim_white_ratio = float(white_px[rim].mean())
+        if rim_white_ratio < 0.28:
+            continue
+        score = area * circularity * rim_white_ratio
+        if score > best_score:
+            best_score = score
+            dx = float(mx) - cx
+            dy = float(my) - cy
+            best_det = MarkerDetection(
+                angle_deg=vector_to_bearing_deg(dx, dy),
+                norm_dist=math.hypot(dx, dy) / max(1.0, r_half),
+                pixel_x=float(mx),
+                pixel_y=float(my),
+                area=area,
+            )
+
+    if best_det is not None:
+        return best_det
+
+    # Pass 2: fallback white-ring contour detector (handles synthetic/non-navy badges)
+    white = cv2.inRange(hsv, np.array([0, 0, 175]), np.array([180, 75, 255]))
+    white_bridged = cv2.dilate(white, k3, iterations=1)
     ring_mask = _radial_mask(h, w, 0.22, 0.96)
     masked = cv2.bitwise_and(white_bridged, ring_mask)
     contours, _ = cv2.findContours(masked, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -106,9 +158,6 @@ def detect_monster_badge_marker(minimap_bgr: np.ndarray) -> MarkerDetection | No
     max_area = 1500.0 * scale_area
     min_r = 7.5 * scale_lin
     max_r = 20.0 * scale_lin
-
-    best_score = -1.0
-    best_det: MarkerDetection | None = None
 
     for cnt in contours:
         area = float(cv2.contourArea(cnt))

@@ -11,6 +11,8 @@ from typing import Any, Callable
 
 import cv2
 
+import numpy as np
+
 from src.brain.client import resize_for_vlm
 from src.brain.prompts import WORLD_HUNT_SYSTEM_PROMPT
 from src.brain.tools import WORLD_HUNT_TOOLS, ParsedToolCall
@@ -18,11 +20,45 @@ from src.capture.screen import crop_minimap
 from src.config import AppConfig, WorldHuntConfig
 from src.control.safety import EmergencyStopTriggered
 from src.nav.minimap import detect_yellow_tracking_marker, shortest_angle_diff
-from src.nav.screen_state import classify_hunt_screen, find_nearest_teleport_to_monster
+from src.nav.screen_state import (
+    annotate_handbook_slots,
+    classify_hunt_screen,
+    count_dead_party_members,
+    crop_handbook_slot_template,
+    crop_handbook_title,
+    detect_handbook_monster_slots,
+    find_nearest_teleport_to_monster,
+    is_handbook_hunt_tab_active,
+    is_handbook_stop_tracking_button,
+    match_handbook_monster_template,
+)
 from src.tasks.domain_detectors import frames_are_similar, has_enemy_hp_hint, is_loading_screen
 
 _HANDBOOK_TOOLS = [
     t for t in WORLD_HUNT_TOOLS if t["function"]["name"] in ("click_ui", "press_key")
+]
+_HANDBOOK_SOM_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "handbook_action",
+            "description": "在《冒险之证》讨伐页执行一个动作",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["click_slot", "click_track", "scroll_down", "close"],
+                    },
+                    "slot_id": {
+                        "type": "integer",
+                        "description": "当 action=click_slot 时填写图片上红底白字编号(1~9)",
+                    },
+                },
+                "required": ["action"],
+            },
+        },
+    }
 ]
 _UNSTUCK_TOOLS = [
     t
@@ -53,13 +89,13 @@ class WorldHuntReport:
 
 
 def _marker_shifted(prev_marker: Any | None, post_marker: Any | None) -> bool:
-    """Return True if the tracking marker vanished or jumped to a new camp after combat."""
+    """Return True if the tracking marker vanished or jumped cleanly to a new camp after combat."""
     if prev_marker is not None and post_marker is None:
         return True
     if prev_marker is not None and post_marker is not None:
         ang_diff = abs(shortest_angle_diff(prev_marker.angle_deg, post_marker.angle_deg))
         dist_diff = abs(post_marker.norm_dist - prev_marker.norm_dist)
-        if ang_diff > 25.0 or dist_diff > 0.22:
+        if ang_diff > 35.0 or dist_diff > 0.30:
             return True
     return False
 
@@ -145,13 +181,14 @@ class WorldHuntTask:
                 lines.append(f"- {item}")
         return "\n".join(lines)
 
-    def _handbook_prompt(self) -> str:
+    def _handbook_som_prompt(self) -> str:
         m = self.hunt_config.target_monster
         return (
-            f"你是原神《冒险之证》操作助手，坐标0~1000。目标怪物：{m}。\n"
-            f"1. 如果右侧标题不是「{m}」，调用 click_ui 点击左侧列表中「{m}」的头像（或在左栏点击「讨伐」标签）。\n"
-            f"2. 如果右侧标题已是「{m}」且右下角按钮写着「追踪」，调用 click_ui(750, 780) 点击「追踪」。\n"
-            f"3. 如果右侧右下角按钮写着「停止追踪」，说明已开启追踪，调用 press_key(key='esc', count=1) 关闭手册。"
+            f"你是原神《冒险之证》助手。目标怪物：{m}。左侧每个怪物头像左上角都有红底白字编号 1~9。\n"
+            f"- 若右侧大标题已是「{m}」且右下角按钮写「停止追踪」 -> action='close'\n"
+            f"- 若右侧大标题已是「{m}」且右下角按钮写「追踪」 -> action='click_track'\n"
+            f"- 否则若左侧带编号的头像里有「{m}」 -> action='click_slot', slot_id=对应红底编号\n"
+            "- 若左侧没看到目标怪物 -> action='scroll_down'"
         )
 
     def _map_prompt(self) -> str:
@@ -193,6 +230,27 @@ class WorldHuntTask:
         last_teleport_norm: tuple[int, int] | None = None
         failed_waypoints: list[tuple[int, int]] = []
         pending_unstuck_vlm = False
+        tried_slots: set[int] = set()
+        last_slot_norm: tuple[int, int] | None = None
+        last_map_click_norm: tuple[int, int] | None = None
+        last_map_click_count = 0
+        template_path = (
+            self.app_config.project_root
+            / "assets"
+            / "templates"
+            / "monsters"
+            / f"{self.hunt_config.target_monster}.png"
+        )
+        cached_template = None
+        if template_path.exists():
+            try:
+                raw_bytes = np.fromfile(str(template_path), dtype=np.uint8)
+                cached_template = cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR)
+            except Exception:
+                cached_template = None
+        template_clicked = False
+        initial_dead: int | None = None
+        last_nav_unclear = False
 
         try:
             while (
@@ -247,7 +305,110 @@ class WorldHuntTask:
                         fast_action = "fast_confirm_teleport"
                         fast_result = self.primitives.click_ui(870, 932, button="left")
                         consecutive_stucks = 0
-                        fast_settle = 1.8
+                        last_map_click_norm = None
+                        last_map_click_count = 0
+                        last_nav_unclear = False
+                        fast_settle = 3.2
+
+                    elif screen == "handbook" and not is_handbook_hunt_tab_active(img_bgr):
+                        # Only auto-switch when we actually detect the colored Handbook [X] button
+                        hh, ww = img_bgr.shape[:2]
+                        x_btn = img_bgr[int(hh * 0.21) : int(hh * 0.26), int(ww * 0.852) : int(ww * 0.888)]
+                        if x_btn.size > 0:
+                            xhsv = cv2.cvtColor(x_btn, cv2.COLOR_BGR2HSV)
+                            xh, xs, xv = (
+                                float(xhsv[:, :, 0].mean()),
+                                float(xhsv[:, :, 1].mean()),
+                                float(xhsv[:, :, 2].mean()),
+                            )
+                            if 80.0 <= xh <= 112.0 and 45.0 <= xs <= 130.0 and 65.0 <= xv <= 145.0:
+                                fast_action = "fast_switch_hunt_tab"
+                                fast_result = self.primitives.click_ui(150, 495, button="left")
+                                fast_settle = 0.85
+
+                    elif screen == "handbook" and hasattr(self.brain_client, "read_text_from_crop"):
+                        title_crop = crop_handbook_title(img_bgr)
+                        title_text, ocr_lat = self.brain_client.read_text_from_crop(title_crop)
+                        target_name = self.hunt_config.target_monster
+                        if target_name in title_text:
+                            if last_slot_norm is not None:
+                                tpl = crop_handbook_slot_template(
+                                    img_bgr, last_slot_norm[0], last_slot_norm[1]
+                                )
+                                if tpl is not None:
+                                    template_path.parent.mkdir(parents=True, exist_ok=True)
+                                    ok_enc, enc_buf = cv2.imencode(".png", tpl)
+                                    if ok_enc:
+                                        enc_buf.tofile(str(template_path))
+                                    cached_template = tpl
+                            if is_handbook_stop_tracking_button(img_bgr):
+                                fast_action = "fast_hb_close_tracked"
+                                fast_result = (
+                                    f"title='{title_text}' ({ocr_lat:.2f}s) 停止追踪 -> "
+                                    + self.primitives.press_key("esc", count=1)
+                                )
+                                tracking_confirmed = True
+                                tried_slots.clear()
+                                last_slot_norm = None
+                                template_clicked = False
+                                fast_settle = 1.15
+                            else:
+                                fast_action = "fast_hb_click_track"
+                                fast_result = (
+                                    f"title='{title_text}' ({ocr_lat:.2f}s) -> "
+                                    + self.primitives.click_ui(750, 780, button="left")
+                                )
+                                tracking_confirmed = True
+                                tried_slots.clear()
+                                last_slot_norm = None
+                                template_clicked = False
+                                fast_settle = 1.35
+                        else:
+                            tp_match = (
+                                match_handbook_monster_template(img_bgr, cached_template)
+                                if cached_template is not None and not template_clicked
+                                else None
+                            )
+                            if tp_match is not None:
+                                tx, ty = tp_match
+                                last_slot_norm = (tx, ty)
+                                template_clicked = True
+                                fast_action = "fast_hb_template_click"
+                                fast_result = (
+                                    f"title='{title_text}' ({ocr_lat:.2f}s) template -> "
+                                    + self.primitives.click_ui(tx, ty, button="left")
+                                )
+                                fast_settle = 0.55
+                            else:
+                                template_clicked = False
+                                hb_slots = detect_handbook_monster_slots(img_bgr)
+                                untried = [
+                                    i for i in range(1, len(hb_slots) + 1) if i not in tried_slots
+                                ]
+                                if not untried:
+                                    rect = self.primitives._get_rect()
+                                    if rect is not None:
+                                        sx, sy = rect.norm_to_screen(355, 500)
+                                        self.primitives.driver.move_mouse_abs(sx, sy)
+                                    self.primitives.driver.scroll(-480)
+                                    safety.sleep(0.15)
+                                    self.primitives.driver.scroll(-480)
+                                    tried_slots.clear()
+                                    last_slot_norm = None
+                                    fast_action = "fast_hb_scroll_down"
+                                    fast_result = f"title='{title_text}' ({ocr_lat:.2f}s) -> scrolled down"
+                                    fast_settle = 0.65
+                                else:
+                                    slot_id = untried[0]
+                                    nx, ny = hb_slots[slot_id - 1]
+                                    tried_slots.add(slot_id)
+                                    last_slot_norm = (nx, ny)
+                                    fast_action = "fast_hb_probe_slot"
+                                    fast_result = (
+                                        f"title='{title_text}' ({ocr_lat:.2f}s) probe #{slot_id} -> "
+                                        + self.primitives.click_ui(nx, ny, button="left")
+                                    )
+                                    fast_settle = 0.55
 
                     elif screen == "world_map":
                         tp = find_nearest_teleport_to_monster(
@@ -255,14 +416,57 @@ class WorldHuntTask:
                         )
                         if tp is not None:
                             wx, wy = tp
-                            fast_action = "fast_pick_teleport"
-                            fast_result = self.primitives.click_ui(wx, wy, button="left")
-                            last_teleport_norm = (wx, wy)
-                            fast_settle = 0.85
+                            if (
+                                last_map_click_norm is not None
+                                and abs(last_map_click_norm[0] - wx) <= 18
+                                and abs(last_map_click_norm[1] - wy) <= 18
+                            ):
+                                last_map_click_count += 1
+                                if last_map_click_count == 2:
+                                    # Overlap list likely opened — click top item on right panel
+                                    fast_action = "fast_pick_overlap_item"
+                                    fast_result = self.primitives.click_ui(715, 485, button="left")
+                                    fast_settle = 0.85
+                                else:
+                                    failed_waypoints.append((wx, wy))
+                                    last_map_click_norm = None
+                                    last_map_click_count = 0
+                                    fast_action = "fast_skip_bad_waypoint"
+                                    fast_result = f"skipped unresponsive waypoint ({wx}, {wy})"
+                                    fast_settle = 0.35
+                            else:
+                                fast_action = "fast_pick_teleport"
+                                fast_result = self.primitives.click_ui(wx, wy, button="left")
+                                last_teleport_norm = (wx, wy)
+                                last_map_click_norm = (wx, wy)
+                                last_map_click_count = 1
+                                fast_settle = 0.85
 
                     elif screen == "overworld":
-                        if enemy_hint:
-                            dur = self.app_config.combat.default_duration_sec
+                        dead_now = count_dead_party_members(img_bgr)
+                        if initial_dead is None:
+                            initial_dead = dead_now
+                        if dead_now >= 2:
+                            stop_reason = (
+                                f"安全保护触发：检测到队伍 {dead_now} 名角色阵亡，已自动中止以防团灭"
+                            )
+                            self._emit(stop_reason)
+                            break
+                        if dead_now > initial_dead:
+                            initial_dead = dead_now
+                            if last_teleport_norm is not None:
+                                failed_waypoints.append(last_teleport_norm)
+                            fast_action = "fast_abort_deadly_waypoint"
+                            fast_result = (
+                                f"检测到新阵亡({dead_now}人)，拉黑当前锚点并按 M 换平地营地: "
+                                + self.primitives.press_key("m", count=1)
+                            )
+                            fast_settle = 1.15
+                            last_nav_unclear = False
+                        elif has_marker:
+                            tracking_confirmed = True
+                        if not fast_action and enemy_hint:
+                            dur = max(14.0, self.app_config.combat.default_duration_sec)
                             cres = self.combat_runner.run_loop(self.combat_profile, duration_sec=dur)
                             collect_msg = self.primitives.scan_and_collect_nearby(3.5)
                             combat_runs += 1
@@ -274,19 +478,43 @@ class WorldHuntTask:
                             post_img = self.capturer.capture_game(
                                 fallback_fullscreen=self.fallback_fullscreen
                             ).target_bgr
+                            if has_enemy_hp_hint(post_img):
+                                extra_dur = 12.0
+                                cres2 = self.combat_runner.run_loop(
+                                    self.combat_profile, duration_sec=extra_dur
+                                )
+                                collect_msg2 = self.primitives.scan_and_collect_nearby(3.5)
+                                combat_runs += 1
+                                combat_total_sec += extra_dur
+                                fast_result += f" -> combat#2 ({cres2.elapsed_sec:.1f}s) -> {collect_msg2}"
+                                post_img = self.capturer.capture_game(
+                                    fallback_fullscreen=self.fallback_fullscreen
+                                ).target_bgr
                             post_mm = crop_minimap(post_img, self.app_config.game.minimap_roi)
                             post_marker = detect_yellow_tracking_marker(post_mm)
                             if not has_enemy_hp_hint(post_img) and _marker_shifted(marker, post_marker):
                                 camps_cleared += 1
                                 steps_in_current_camp = 0
                                 consecutive_stucks = 0
+                                last_nav_unclear = False
                                 fast_result += (
                                     f" | 营地 {camps_cleared}/{self.hunt_config.target_camps} 已清理"
                                 )
-                        elif has_marker:
-                            nav_res = self.navigator.follow_tracking_marker(
-                                max_seconds=22.0, sprint=True, stop_on_enemy=True
-                            )
+                        elif not fast_action and has_marker:
+                            start_dist = marker.norm_dist if marker is not None else 1.0
+                            try:
+                                nav_res = self.navigator.follow_tracking_marker(
+                                    max_seconds=18.0,
+                                    sprint=True,
+                                    stop_on_enemy=True,
+                                    initial_dead_count=initial_dead or 0,
+                                )
+                            except TypeError:
+                                nav_res = self.navigator.follow_tracking_marker(
+                                    max_seconds=18.0,
+                                    sprint=True,
+                                    stop_on_enemy=True,
+                                )
                             nav_runs += 1
                             if nav_res.oculus_detected:
                                 oculus_alerts += 1
@@ -295,11 +523,35 @@ class WorldHuntTask:
                                 f"nav status={nav_res.status} steps={nav_res.steps_taken} "
                                 f"dist={nav_res.last_marker_dist}"
                             )
-                            if nav_res.status in ("enemy_encountered", "arrived"):
+                            if nav_res.status == "party_member_died":
+                                post_d = count_dead_party_members(
+                                    self.capturer.capture_game(
+                                        fallback_fullscreen=self.fallback_fullscreen
+                                    ).target_bgr
+                                )
+                                initial_dead = max(initial_dead or 0, post_d)
+                                if initial_dead >= 2:
+                                    stop_reason = (
+                                        f"安全保护触发：检测到队伍 {initial_dead} 名角色阵亡，已自动中止以防团灭"
+                                    )
+                                    self._emit(stop_reason)
+                                    break
+                                if last_teleport_norm is not None:
+                                    failed_waypoints.append(last_teleport_norm)
+                                fast_action = "fast_abort_deadly_waypoint"
+                                fast_result += " -> 拉黑当前锚点并按 M 换平地营地: " + self.primitives.press_key(
+                                    "m", count=1
+                                )
+                                fast_settle = 1.15
+                            elif nav_res.status in ("enemy_encountered", "arrived") or (
+                                nav_res.status in ("marker_lost", "timeout")
+                                and nav_res.last_marker_dist is not None
+                                and nav_res.last_marker_dist <= 0.42
+                            ):
                                 dur = (
-                                    self.app_config.combat.default_duration_sec
+                                    max(14.0, self.app_config.combat.default_duration_sec)
                                     if nav_res.status == "enemy_encountered"
-                                    else 10.0
+                                    else 14.0
                                 )
                                 cres = self.combat_runner.run_loop(
                                     self.combat_profile, duration_sec=dur
@@ -314,37 +566,78 @@ class WorldHuntTask:
                                 post_img = self.capturer.capture_game(
                                     fallback_fullscreen=self.fallback_fullscreen
                                 ).target_bgr
+                                if has_enemy_hp_hint(post_img):
+                                    extra_dur = 12.0
+                                    cres2 = self.combat_runner.run_loop(
+                                        self.combat_profile, duration_sec=extra_dur
+                                    )
+                                    collect_msg2 = self.primitives.scan_and_collect_nearby(3.5)
+                                    combat_runs += 1
+                                    combat_total_sec += extra_dur
+                                    fast_result += (
+                                        f" -> combat#2 ({cres2.elapsed_sec:.1f}s) -> {collect_msg2}"
+                                    )
+                                    post_img = self.capturer.capture_game(
+                                        fallback_fullscreen=self.fallback_fullscreen
+                                    ).target_bgr
                                 post_mm = crop_minimap(post_img, self.app_config.game.minimap_roi)
                                 post_marker = detect_yellow_tracking_marker(post_mm)
-                                if not has_enemy_hp_hint(post_img) and (
-                                    nav_res.status == "arrived"
-                                    or _marker_shifted(marker, post_marker)
-                                ):
+                                shifted = _marker_shifted(marker, post_marker)
+                                if shifted and not getattr(self.primitives.driver, "dry_run", False):
+                                    # Double-check after 0.4s to avoid transient occlusion false clears
+                                    safety.sleep(0.4)
+                                    post_img2 = self.capturer.capture_game(
+                                        fallback_fullscreen=self.fallback_fullscreen
+                                    ).target_bgr
+                                    post_mm2 = crop_minimap(
+                                        post_img2, self.app_config.game.minimap_roi
+                                    )
+                                    post_marker2 = detect_yellow_tracking_marker(post_mm2)
+                                    shifted = _marker_shifted(marker, post_marker2)
+                                    post_img = post_img2
+                                if not has_enemy_hp_hint(post_img) and shifted:
                                     camps_cleared += 1
                                     steps_in_current_camp = 0
                                     consecutive_stucks = 0
+                                    last_nav_unclear = False
+                                    if self.hunt_config.save_debug_frames:
+                                        cv2.imwrite(
+                                            str(self.log_dir / f"camp_{camps_cleared}_after.jpg"),
+                                            post_img,
+                                        )
                                     fast_result += (
                                         f" | 营地 {camps_cleared}/{self.hunt_config.target_camps} 已清理"
                                     )
-                            elif nav_res.status == "stuck":
-                                consecutive_stucks += 1
-                                if consecutive_stucks >= 2:
-                                    if last_teleport_norm is not None:
-                                        failed_waypoints.append(last_teleport_norm)
-                                    consecutive_stucks = 0
-                                    fast_action = "fast_reteleport_after_stuck"
-                                    fast_result += " -> 连续卡住，按 M 换传送锚点: " + self.primitives.press_key(
-                                        "m", count=1
-                                    )
-                                    fast_settle = 1.15
                                 else:
-                                    pending_unstuck_vlm = True
-                                    fast_result += " -> 请求 VLM 单次脱困"
-                        elif tracking_confirmed:
+                                    last_nav_unclear = True
+                            elif nav_res.status in ("stuck", "timeout", "marker_lost"):
+                                last_nav_unclear = True
+                                no_progress = nav_res.last_marker_dist is None or (
+                                    start_dist - nav_res.last_marker_dist
+                                ) < 0.08
+                                if no_progress:
+                                    consecutive_stucks += 1
+                                    if nav_res.status == "marker_lost" or consecutive_stucks >= 2:
+                                        if last_teleport_norm is not None:
+                                            failed_waypoints.append(last_teleport_norm)
+                                        consecutive_stucks = 0
+                                        fast_action = "fast_reteleport_after_stuck"
+                                        fast_result += (
+                                            " -> 无位移/丢失追踪，按 M 换传送锚点: "
+                                            + self.primitives.press_key("m", count=1)
+                                        )
+                                        fast_settle = 1.15
+                                    else:
+                                        pending_unstuck_vlm = True
+                                        fast_result += " -> 无位移，请求 VLM 单次脱困"
+                        elif not fast_action and tracking_confirmed:
+                            if last_nav_unclear and last_teleport_norm is not None:
+                                failed_waypoints.append(last_teleport_norm)
+                                last_nav_unclear = False
                             fast_action = "fast_open_map"
                             fast_result = self.primitives.press_key("m", count=1)
                             fast_settle = 1.15
-                        else:
+                        elif not fast_action:
                             fast_action = "fast_open_handbook"
                             fast_result = self.primitives.press_key("f1", count=1)
                             fast_settle = 1.15
@@ -389,15 +682,30 @@ class WorldHuntTask:
                         continue
 
                 # ---------------- Focused VLM Decision Fallback ----------------
+                if screen != "handbook":
+                    tried_slots.clear()
+                handbook_slots: list[tuple[int, int]] = []
+                frame_for_vlm = img_bgr
+
                 if pending_unstuck_vlm:
                     pending_unstuck_vlm = False
                     system_prompt = self._unstuck_prompt()
                     tools = _UNSTUCK_TOOLS
                     instruction = "导航刚回报卡住，请观察前方地形输出 1 个脱困工具。"
                 elif screen == "handbook":
-                    system_prompt = self._handbook_prompt()
-                    tools = _HANDBOOK_TOOLS
-                    instruction = "观察当前《冒险之证》界面，输出 1 个工具调用。"
+                    handbook_slots = detect_handbook_monster_slots(img_bgr)
+                    frame_for_vlm = annotate_handbook_slots(img_bgr, handbook_slots)
+                    system_prompt = self._handbook_som_prompt()
+                    tools = _HANDBOOK_SOM_TOOLS
+                    tried_hint = (
+                        f"已点过但不是目标的编号：{sorted(tried_slots)}（请勿重复点击）。"
+                        if tried_slots
+                        else ""
+                    )
+                    instruction = (
+                        f"目标怪物：「{self.hunt_config.target_monster}」。{tried_hint}"
+                        f"左侧可见编号 1~{len(handbook_slots)}，请调用 handbook_action。"
+                    )
                 elif screen == "world_map":
                     system_prompt = self._map_prompt()
                     tools = _HANDBOOK_TOOLS
@@ -415,7 +723,7 @@ class WorldHuntTask:
                     )
 
                 vlm_frame = resize_for_vlm(
-                    img_bgr, (self.app_config.game.vlm_width, self.app_config.game.vlm_height)
+                    frame_for_vlm, (self.app_config.game.vlm_width, self.app_config.game.vlm_height)
                 )
                 decision = self.brain_client.decide_from_frame(
                     frame_bgr=vlm_frame,
@@ -462,7 +770,63 @@ class WorldHuntTask:
                 result_text = ""
                 settle_after = 0.0
 
-                if name == "click_ui":
+                if name == "handbook_action":
+                    hb_act = str(args.get("action", "")).strip().lower()
+                    if hb_act == "close":
+                        result_text = self.primitives.press_key("esc", count=1)
+                        tracking_confirmed = True
+                        tried_slots.clear()
+                        settle_after = 1.15
+                    elif hb_act == "click_track":
+                        result_text = self.primitives.click_ui(750, 780, button="left")
+                        tracking_confirmed = True
+                        tried_slots.clear()
+                        settle_after = 1.25
+                    elif hb_act == "scroll_down":
+                        rect = self.primitives._get_rect()
+                        if rect is not None:
+                            sx, sy = rect.norm_to_screen(355, 500)
+                            self.primitives.driver.move_mouse_abs(sx, sy)
+                        self.primitives.driver.scroll(-420)
+                        tried_slots.clear()
+                        result_text = "scrolled handbook list down (-420)"
+                        settle_after = 0.60
+                    elif hb_act == "click_slot":
+                        raw_id = args.get("slot_id")
+                        try:
+                            slot_id = int(raw_id) if raw_id is not None else -1
+                        except (TypeError, ValueError):
+                            slot_id = -1
+                        if slot_id < 1 or slot_id > len(handbook_slots) or slot_id in tried_slots:
+                            untried = [i for i in range(1, len(handbook_slots) + 1) if i not in tried_slots]
+                            if not untried:
+                                rect = self.primitives._get_rect()
+                                if rect is not None:
+                                    sx, sy = rect.norm_to_screen(355, 500)
+                                    self.primitives.driver.move_mouse_abs(sx, sy)
+                                self.primitives.driver.scroll(-420)
+                                tried_slots.clear()
+                                result_text = "all slots tried -> scrolled handbook list down (-420)"
+                                settle_after = 0.60
+                            else:
+                                slot_id = untried[0]
+                                nx, ny = handbook_slots[slot_id - 1]
+                                tried_slots.add(slot_id)
+                                result_text = (
+                                    f"slot fallback -> #{slot_id} "
+                                    + self.primitives.click_ui(nx, ny, button="left")
+                                )
+                                settle_after = 0.65
+                        else:
+                            nx, ny = handbook_slots[slot_id - 1]
+                            tried_slots.add(slot_id)
+                            result_text = f"slot #{slot_id} " + self.primitives.click_ui(
+                                nx, ny, button="left"
+                            )
+                            settle_after = 0.65
+                    else:
+                        result_text = f"ignored unknown handbook_action '{hb_act}'"
+                elif name == "click_ui":
                     cx = int(args.get("x", 500))
                     cy = int(args.get("y", 500))
                     result_text = self.primitives.click_ui(
@@ -471,6 +835,22 @@ class WorldHuntTask:
                     if screen == "handbook" and cx >= 650 and cy >= 700:
                         tracking_confirmed = True
                         settle_after = 1.15
+                    elif screen == "handbook" and not is_handbook_hunt_tab_active(img_bgr):
+                        # Only auto-switch when we actually detect the colored Handbook [X] button
+                        hh, ww = img_bgr.shape[:2]
+                        x_btn = img_bgr[int(hh * 0.21) : int(hh * 0.26), int(ww * 0.852) : int(ww * 0.888)]
+                        if x_btn.size > 0:
+                            xhsv = cv2.cvtColor(x_btn, cv2.COLOR_BGR2HSV)
+                            xh, xs, xv = (
+                                float(xhsv[:, :, 0].mean()),
+                                float(xhsv[:, :, 1].mean()),
+                                float(xhsv[:, :, 2].mean()),
+                            )
+                            if 80.0 <= xh <= 112.0 and 45.0 <= xs <= 130.0 and 65.0 <= xv <= 145.0:
+                                fast_action = "fast_switch_hunt_tab"
+                                fast_result = self.primitives.click_ui(150, 495, button="left")
+                                fast_settle = 0.85
+
                     elif screen == "world_map":
                         last_teleport_norm = (cx, cy)
                         settle_after = 0.85

@@ -90,8 +90,8 @@ navigation:
   heading_deadzone_deg: 12.0
   turn_gain: 0.75
   max_turn_step_deg: 55.0
-  step_walk_sec: 0.85
-  arrival_norm_dist: 0.28
+  step_walk_sec: 0.70
+  arrival_norm_dist: 0.36
   stuck_threshold: 2.2
   stuck_max_strikes: 3
   detect_oculus: true
@@ -99,8 +99,8 @@ navigation:
 world_hunt:
   target_monster: "丘丘人"
   target_camps: 5
-  max_steps_per_camp: 20
-  max_total_steps: 120
+  max_steps_per_camp: 30
+  max_total_steps: 180
   max_cost_cny: 2.0
   save_debug_frames: true
 
