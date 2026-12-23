@@ -257,9 +257,16 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         oculus_beep=bool(raw_hud.get("oculus_beep", True)),
     )
 
-    active_backend = os.getenv("KIDOU_BACKEND", "").strip() or str(
-        data.get("active_backend", "volcengine")
-    )
+    env_backend = os.getenv("KIDOU_BACKEND", "").strip()
+    if env_backend:
+        active_backend = env_backend
+    else:
+        active_backend = str(data.get("active_backend", "volcengine"))
+        if active_backend in backends and not backends[active_backend].resolve_api_key():
+            for b_name, b_cfg in backends.items():
+                if b_name != "ollama" and b_cfg.resolve_api_key():
+                    active_backend = b_name
+                    break
 
     return AppConfig(
         active_backend=active_backend,

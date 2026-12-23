@@ -216,3 +216,16 @@ def test_run_backend_benchmark_mixed_success_and_skip(tmp_path: Path, monkeypatc
     md_text = (report.report_dir / "report.md").read_text(encoding="utf-8")
     assert "volcengine" in md_text
     assert "RTX 4070 Ti" in md_text
+
+
+def test_auto_select_backend_with_available_key(monkeypatch) -> None:
+    monkeypatch.delenv("KIDOU_BACKEND", raising=False)
+    monkeypatch.delenv("VOLCENGINE_API_KEY", raising=False)
+    monkeypatch.setenv("OPENCODE_API_KEY", "sk-test-opencode")
+
+    cfg = load_config("config.yaml")
+    assert cfg.active_backend == "opencode"
+
+    monkeypatch.setenv("KIDOU_BACKEND", "volcengine")
+    cfg_override = load_config("config.yaml")
+    assert cfg_override.active_backend == "volcengine"
