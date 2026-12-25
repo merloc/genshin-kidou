@@ -24,13 +24,26 @@ DEFAULT_GENSHIN_CLASSES: tuple[str, ...] = (
 _AVATAR_LABELS: frozenset[str] = frozenset({"enemy", "monster", "person", "character", "player"})
 
 
-def _ensure_yolo_cache_env() -> None:
-    """Default YOLO_CONFIG_DIR into repository .cache so C: is not filled."""
-    if not os.environ.get("YOLO_CONFIG_DIR"):
+def _ensure_yolo_cache_env() -> Path | None:
+    """Default YOLO/CLIP caches to E:\\ai_cache (NVMe) if present, else repo .cache."""
+    nvme_root = Path("E:/ai_cache")
+    if nvme_root.exists():
+        cfg_dir = nvme_root / "ultralytics"
+        cache_root = nvme_root
+    else:
         repo_root = Path(__file__).resolve().parents[2]
-        cfg_dir = repo_root / ".cache" / "ultralytics"
+        cache_root = repo_root / ".cache"
+        cfg_dir = cache_root / "ultralytics"
+    if not os.environ.get("YOLO_CONFIG_DIR"):
         cfg_dir.mkdir(parents=True, exist_ok=True)
         os.environ["YOLO_CONFIG_DIR"] = str(cfg_dir)
+    if not os.environ.get("XDG_CACHE_HOME"):
+        os.environ["XDG_CACHE_HOME"] = str(cache_root)
+    if not os.environ.get("TORCH_HOME"):
+        torch_dir = cache_root / "torch"
+        torch_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["TORCH_HOME"] = str(torch_dir)
+    return cache_root if nvme_root.exists() else None
 
 
 def filter_hud_and_self_boxes(boxes: Sequence[DetectionBox]) -> list[DetectionBox]:
@@ -135,10 +148,24 @@ class TargetDetector:
         self._load_attempted = True
         if self.weights_path is None:
             return
-        _ensure_yolo_cache_env()
+        cache_root = _ensure_yolo_cache_env()
         try:
             import torch  # type: ignore
             from ultralytics import YOLO  # type: ignore
+
+            if cache_root is not None:
+                try:
+                    from ultralytics.utils import SETTINGS  # type: ignore
+
+                    SETTINGS.update(
+                        {
+                            "weights_dir": str(cache_root / "weights"),
+                            "runs_dir": str(cache_root / "runs"),
+                            "datasets_dir": str(cache_root / "datasets"),
+                        }
+                    )
+                except Exception:
+                    pass
 
             self.weights_path.parent.mkdir(parents=True, exist_ok=True)
             is_world = "world" in self.weights_path.name.lower()

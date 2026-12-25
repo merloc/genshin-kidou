@@ -15,10 +15,14 @@ import numpy as np
 
 
 def _ensure_hf_cache_env() -> None:
-    """Default HF_HOME into the repository .cache directory so C: is not filled."""
+    """Default HF_HOME to E:\\ai_cache\\huggingface (NVMe) if present, else repo .cache."""
     if not os.environ.get("HF_HOME"):
-        repo_root = Path(__file__).resolve().parents[2]
-        cache_dir = repo_root / ".cache" / "huggingface"
+        nvme_root = Path("E:/ai_cache")
+        if nvme_root.exists():
+            cache_dir = nvme_root / "huggingface"
+        else:
+            repo_root = Path(__file__).resolve().parents[2]
+            cache_dir = repo_root / ".cache" / "huggingface"
         cache_dir.mkdir(parents=True, exist_ok=True)
         os.environ["HF_HOME"] = str(cache_dir)
 

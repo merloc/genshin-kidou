@@ -132,7 +132,7 @@ s1:
   enable_depth: true       # FP16 Depth Anything V2 Small (L/C/R/脚底悬崖 4 扇区深度)
   enable_detector: true    # FP16 YOLO-World 开词汇检测 (怪物/宝箱/掉落物/特产)
   depth_model_id: "depth-anything/Depth-Anything-V2-Small-hf"
-  detector_weights: "assets/models/yolov8s-worldv2.pt"
+  detector_weights: "E:/ai_cache/models/yolov8s-worldv2.pt"
   detector_conf: 0.35
   detector_classes:
     - "monster"

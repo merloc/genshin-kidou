@@ -1056,9 +1056,11 @@ def cmd_agent(
         enabled=(cfg.s1.enable_depth and not dry_run),
         model_id=cfg.s1.depth_model_id,
     )
+    det_weights_cfg = Path(cfg.s1.detector_weights)
+    det_weights_path = det_weights_cfg if det_weights_cfg.is_absolute() else (cfg.project_root / det_weights_cfg)
     detector = TargetDetector(
         enabled=(cfg.s1.enable_detector and not dry_run),
-        weights_path=cfg.project_root / cfg.s1.detector_weights,
+        weights_path=det_weights_path,
         classes=cfg.s1.detector_classes,
         conf_threshold=cfg.s1.detector_conf,
         low_conf_min=cfg.flywheel.low_conf_min,
@@ -1100,9 +1102,13 @@ def cmd_agent(
         items_s = list(ws_now.interact_items) if ws_now else []
         scr_s = ws_now.screen_state if ws_now else "-"
         dets_s = len(ws_now.detections) if ws_now else 0
+        if ws_now and ws_now.depth_sectors is not None:
+            depth_s = f"(C={ws_now.depth_sectors[1]:.2f} cliff={ws_now.depth_sectors[3]:.2f})"
+        else:
+            depth_s = "n/a"
         console.print(
             f"[cyan][S2 E{cmd.epoch_id}][/cyan] op=[bold]{cmd.op}[/bold] raw={cmd.raw!r} "
-            f"| lat={s2.last_latency_sec:.2f}s | scr={scr_s} heading={heading_s} dets={dets_s} F={items_s} | cost=¥{s2.cost_tracker.total_cost_cny:.4f}"
+            f"| lat={s2.last_latency_sec:.2f}s | scr={scr_s} heading={heading_s} depth={depth_s} dets={dets_s} F={items_s} | cost=¥{s2.cost_tracker.total_cost_cny:.4f}"
         )
         if cmd.op == "COMBAT":
             if agent_log_dir is not None and not milestone_snaps["combat"]:
