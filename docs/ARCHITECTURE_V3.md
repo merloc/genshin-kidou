@@ -2,6 +2,7 @@
 
 > **文档定位**：面向 **Skydive / MiniSkydive / StreamRUA（全双工实时多模态 Agent）+ SuperServo（精密高频 System 0）** 范式的下一代架构蓝图。  
 > **适用仓库**：`genshin-kidou`（基线版本 `1560315` / v2.0）  
+> **最新实机验证**：[V3_LIVE_VERIFICATION_REPORT.md](./V3_LIVE_VERIFICATION_REPORT.md)（纯 VLM + 完整神经 S1 对比、问题诊断与解决方案）  
 > **目标硬件**：单卡 `RTX 4070 Ti (12GB)` + Windows `1280×720` 16:9 窗口化《原神》 + 云端/本地双模 VLM  
 > **安全红线**：严格坚持纯视觉截屏 + Win32 标准硬件扫描码键鼠模拟（非侵入式），绝不读内存、绝不注入 DLL；保留全局 `F12` 急停与人类物理抢占最高优先级。
 
