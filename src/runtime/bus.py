@@ -79,6 +79,23 @@ class RuntimeBus:
         with self._lock:
             return self._world_state
 
+    def wait_fresh_world_state(
+        self,
+        min_epoch_id: int,
+        min_ts_mono: float = 0.0,
+        timeout_sec: float = 1.5,
+        poll_sec: float = 0.025,
+    ) -> WorldState | None:
+        """Wait until S1 publishes a WorldState at or after (min_epoch_id, min_ts_mono)."""
+        deadline = time.monotonic() + max(0.0, float(timeout_sec))
+        ws = self.get_world_state()
+        while time.monotonic() < deadline:
+            if ws is not None and ws.epoch_id >= min_epoch_id and ws.ts_mono >= min_ts_mono:
+                return ws
+            time.sleep(max(0.005, float(poll_sec)))
+            ws = self.get_world_state()
+        return ws
+
     def set_subgoal(self, subgoal: Subgoal) -> bool:
         with self._lock:
             if subgoal.epoch_id != self._epoch_id:

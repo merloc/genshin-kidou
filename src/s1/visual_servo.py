@@ -46,6 +46,8 @@ class VisualServo:
         self._close_without_prompt_count: int = 0
         self._nav_stuck_ticks: int = 0
         self._loot_tick: int = 0
+        self._last_valid_heading_deg: float | None = None
+        self._last_valid_heading_ts: float = -1e9
 
     def _find_target_box(self, state: WorldState, target: str) -> DetectionBox | None:
         if not state.detections:
@@ -110,14 +112,18 @@ class VisualServo:
                 lock_move_y = 0.35
             elif state.marker_angle_deg is not None and state.heading_deg is not None:
                 err = shortest_angle_diff(state.heading_deg, float(state.marker_angle_deg))
-                if abs(err) > 15.0:
+                if abs(err) > 12.0:
                     lock_yaw = max(-120.0, min(120.0, err * 1.8))
-                    lock_move_y = 0.6
+                lock_move_y = 0.65
 
             if intent is not None:
                 if abs(lock_yaw) > 1e-3 or (lock_move_y > 0.0 and intent.move_y < lock_move_y):
                     yaw_final = lock_yaw if abs(lock_yaw) > abs(intent.yaw_rate_dps) else intent.yaw_rate_dps
-                    mv_final = max(intent.move_y, lock_move_y) if intent.click_norm_xy is not None or intent.tap_keys == ("e",) else intent.move_y
+                    mv_final = (
+                        max(intent.move_y, lock_move_y)
+                        if (intent.click_norm_xy is not None or intent.tap_keys in (("e",), ()))
+                        else intent.move_y
+                    )
                     intent = replace(intent, yaw_rate_dps=yaw_final, move_y=mv_final)
                 return intent, triggers
             if abs(lock_yaw) > 1e-3 or lock_move_y > 0.0:
@@ -236,18 +242,41 @@ class VisualServo:
                 )
 
             yaw_rate = 0.0
+            move_y = 1.0
+            sprint = bool(subgoal.args.get("sprint", True))
+            if state.heading_deg is not None:
+                self._last_valid_heading_deg = float(state.heading_deg)
+                self._last_valid_heading_ts = now
+            heading = (
+                float(state.heading_deg)
+                if state.heading_deg is not None
+                else (
+                    self._last_valid_heading_deg
+                    if self._last_valid_heading_deg is not None and (now - self._last_valid_heading_ts) <= 0.6
+                    else None
+                )
+            )
             target_bearing = subgoal.args.get("bearing")
             if target_bearing is None:
                 target_bearing = state.marker_angle_deg
-            if target_bearing is not None and state.heading_deg is not None:
-                err = shortest_angle_diff(state.heading_deg, float(target_bearing))
-                if abs(err) > 8.0:
+            if target_bearing is not None and heading is not None:
+                err = shortest_angle_diff(heading, float(target_bearing))
+                if abs(err) > 45.0:
+                    # Turn quickly with gentle forward jog so body arrow stays locked to rotating camera.
+                    yaw_rate = max(-160.0, min(160.0, err * 2.6))
+                    move_y = 0.30
+                    sprint = False
+                elif abs(err) > 6.0:
                     yaw_rate = max(-140.0, min(140.0, err * 2.2))
 
             move_x = 0.0
             jump = False
             bias = str(subgoal.args.get("bias", "")).strip().lower()
-            if state.depth_sectors is not None and state.depth_sectors[1] < self.obstacle_threshold:
+            if (
+                state.depth_sectors is not None
+                and state.depth_sectors[1] < self.obstacle_threshold
+                and state.stuck_score >= 0.65
+            ):
                 side = choose_avoidance_side(state.depth_sectors, bias)
                 move_x = side * 0.85
                 yaw_rate = side * 65.0
@@ -284,7 +313,6 @@ class VisualServo:
             else:
                 self._nav_stuck_ticks = 0
 
-            sprint = bool(subgoal.args.get("sprint", True))
             nav_taps = ("f",) if _has_valid_loot_item(state.interact_items) else ()
             return (
                 MotionIntent(
@@ -293,7 +321,7 @@ class VisualServo:
                     source="s1",
                     ttl_sec=0.45,
                     move_x=move_x,
-                    move_y=1.0,
+                    move_y=move_y,
                     sprint=sprint,
                     jump=jump,
                     yaw_rate_dps=yaw_rate,

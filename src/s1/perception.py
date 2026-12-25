@@ -83,7 +83,7 @@ class S1PerceptionThread:
         screen_state = "loading" if in_loading else classify_hunt_screen(bgr)
         revive_open = (
             False
-            if screen_state in ("loading", "overworld", "paimon_menu")
+            if screen_state in ("loading", "overworld", "paimon_menu", "world_map", "map_teleport_popup", "handbook")
             else detect_revive_modal(bgr)
         )
         enemy_x = None if (in_loading or revive_open) else find_enemy_hp_center_x_norm(bgr)
@@ -109,7 +109,7 @@ class S1PerceptionThread:
         self._prev_mm = mm
 
         sectors = None
-        if not in_loading and not revive_open:
+        if not in_loading and not revive_open and (self.depth.enabled or self.depth._estimator_fn is not None):
             sectors = self.depth.estimate_sectors(bgr, throttled=vram.throttle_depth)
 
         dets = ()

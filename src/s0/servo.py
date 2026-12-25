@@ -112,23 +112,31 @@ class ServoController:
                 for k in intent.tap_keys:
                     self.driver.press_key(k, hold_sec=0.04)
 
-        # Absolute UI click mutex: suspend relative 3D yaw for >=2 ticks
+        # Mouse click: combat attacks click in-place without jerking 3D camera or suspending yaw;
+        # UI clicks use absolute positioning and suspend relative 3D yaw for >=2 ticks.
         if intent.click_norm_xy is not None:
             click_token = (intent.epoch_id, intent.base_frame_ts, intent.click_norm_xy)
             if click_token != self._last_clicked_token:
                 self._last_clicked_token = click_token
-                self._yaw_suspend_ticks = 2
-                self._smooth_yaw_dps = 0.0
-                self._smooth_pitch_dps = 0.0
-                frame = self.bus.get_latest_frame()
-                if frame is not None:
-                    sx, sy = frame.window_rect.norm_to_screen(
-                        intent.click_norm_xy[0], intent.click_norm_xy[1]
-                    )
-                    self.driver.click_abs(sx, sy, button=intent.click_button, hold_sec=0.03)
-                if self.on_action is not None:
-                    self.on_action(intent, {"clicked": intent.click_norm_xy})
-                return True
+                if intent.source == "combat":
+                    self.driver.mouse_down(intent.click_button)
+                    try:
+                        self.driver.safety.sleep(0.03)
+                    finally:
+                        self.driver.mouse_up(intent.click_button, bypass_stop_check=True)
+                else:
+                    self._yaw_suspend_ticks = 2
+                    self._smooth_yaw_dps = 0.0
+                    self._smooth_pitch_dps = 0.0
+                    frame = self.bus.get_latest_frame()
+                    if frame is not None:
+                        sx, sy = frame.window_rect.norm_to_screen(
+                            intent.click_norm_xy[0], intent.click_norm_xy[1]
+                        )
+                        self.driver.click_abs(sx, sy, button=intent.click_button, hold_sec=0.03)
+                    if self.on_action is not None:
+                        self.on_action(intent, {"clicked": intent.click_norm_xy})
+                    return True
 
         # 3D relative camera yaw/pitch smoothing + clamping
         dx_px = 0

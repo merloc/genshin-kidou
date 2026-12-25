@@ -105,9 +105,12 @@ class V3SkillExecutor:
         self.camps_cleared: int = 0
         self.loot_started_ts: float = -1e9
         self._loot_done_after_combat: bool = True
+        self._saw_enemy_hp: bool = False
         self._camp_start_marker_ang: float | None = None
         self._initial_pickups: int = 0
         self._nav_stuck_since: float | None = None
+        self._missing_marker_ticks: int = 0
+        self._last_marker_dist: float | None = None
 
     def _emit(self, msg: str) -> None:
         if self._on_event is not None:
@@ -156,6 +159,7 @@ class V3SkillExecutor:
         if state.screen_state == "paimon_menu" or state.revive_modal_open:
             return CompactCommand(op="KEY", args={"key": "esc"}, raw="KEY esc", epoch_id=ep)
         if state.enemy_hp_present:
+            self._saw_enemy_hp = True
             self.last_combat_ts = now
             self._loot_done_after_combat = False
             if self._camp_start_marker_ang is None and state.marker_angle_deg is not None:
@@ -167,7 +171,7 @@ class V3SkillExecutor:
                 epoch_id=ep,
             )
 
-        if (now - self.last_combat_ts) <= 9.0 and not self._loot_done_after_combat:
+        if self._saw_enemy_hp and (now - self.last_combat_ts) <= 9.0 and not self._loot_done_after_combat:
             if self.loot_started_ts < self.last_combat_ts:
                 self.loot_started_ts = now
                 self._initial_pickups = self.bus.pickup_count
@@ -175,6 +179,7 @@ class V3SkillExecutor:
             if (now - self.loot_started_ts) < 5.5:
                 return CompactCommand(op="LOOT", args={"ttl": 3.0}, raw="LOOT ttl=3.0", epoch_id=ep)
             self._loot_done_after_combat = True
+            self._saw_enemy_hp = False
             marker_shifted = (
                 self._camp_start_marker_ang is not None
                 and (
@@ -198,9 +203,25 @@ class V3SkillExecutor:
             return CompactCommand(op="TELEPORT", args={}, raw="TELEPORT", epoch_id=ep)
 
         if state.screen_state == "overworld":
-            if state.marker_angle_deg is None:
+            if state.marker_angle_deg is not None:
+                self._missing_marker_ticks = 0
+                if state.marker_norm_dist is not None:
+                    self._last_marker_dist = float(state.marker_norm_dist)
+            else:
+                if self._last_marker_dist is not None and self._last_marker_dist <= 0.36:
+                    self._last_marker_dist = None
+                    return CompactCommand(
+                        op="COMBAT",
+                        args={"profile": "default", "mode": "engage", "ttl": 5.0},
+                        raw="COMBAT profile=default mode=engage ttl=5.0",
+                        epoch_id=ep,
+                    )
+                if self.teleported_for_track and self._missing_marker_ticks < 6:
+                    self._missing_marker_ticks += 1
+                    return CompactCommand(op="WAIT", args={"seconds": 0.35}, raw="WAIT 0.35", epoch_id=ep)
                 if self.tracked_monster and not self.teleported_for_track:
                     return CompactCommand(op="TELEPORT", args={}, raw="TELEPORT", epoch_id=ep)
+                self._missing_marker_ticks = 0
                 return CompactCommand(
                     op="TRACK",
                     args={"monster": target},
@@ -209,6 +230,15 @@ class V3SkillExecutor:
                 )
             if not self.teleported_for_track and (state.marker_norm_dist or 1.0) >= 0.65:
                 return CompactCommand(op="TELEPORT", args={}, raw="TELEPORT", epoch_id=ep)
+            if state.marker_norm_dist is not None and state.marker_norm_dist <= 0.24:
+                if self._camp_start_marker_ang is None:
+                    self._camp_start_marker_ang = state.marker_angle_deg
+                return CompactCommand(
+                    op="COMBAT",
+                    args={"profile": "default", "mode": "engage", "ttl": 5.0},
+                    raw="COMBAT profile=default mode=engage ttl=5.0",
+                    epoch_id=ep,
+                )
             if state.stuck_score >= 0.85:
                 if self._nav_stuck_since is None:
                     self._nav_stuck_since = now
@@ -219,6 +249,13 @@ class V3SkillExecutor:
             else:
                 self._nav_stuck_since = None
             ang = round(float(state.marker_angle_deg), 1)
+            if state.marker_norm_dist is not None and state.marker_norm_dist <= 0.36:
+                return CompactCommand(
+                    op="NAV",
+                    args={"bearing": ang, "sprint": False, "ttl": 4.0},
+                    raw=f"NAV bearing={ang} sprint=0 ttl=4.0",
+                    epoch_id=ep,
+                )
             return CompactCommand(
                 op="NAV",
                 args={"bearing": ang, "sprint": True, "ttl": 5.0},
@@ -240,6 +277,8 @@ class V3SkillExecutor:
         op_u = op.upper().strip()
         self.skill_idx += 1
         self.bus.set_bgi_locked(True, f"skill:{op_u}")
+        new_ep: int | None = None
+        t_done: float = 0.0
         try:
             self.driver.release_all()
             if op_u == "REVIVE":
@@ -251,12 +290,20 @@ class V3SkillExecutor:
                 ok, note = self.execute_teleport()
             else:
                 ok, note = False, f"unknown_skill:{op_u}"
-            self.bus.bump_epoch(f"skill:{op_u}")
+            new_ep = self.bus.bump_epoch(f"skill:{op_u}")
+            t_done = time.monotonic()
             self._emit(f"[SKILL {op_u}] ok={ok} | {note}")
-            return ok, note
         finally:
             self.driver.release_all()
             self.bus.set_bgi_locked(False, "")
+        dry_run = bool(getattr(self.driver, "dry_run", False))
+        if new_ep is not None and not dry_run and self._sleep_override is None:
+            self.bus.wait_fresh_world_state(
+                min_epoch_id=new_ep,
+                min_ts_mono=t_done,
+                timeout_sec=1.5,
+            )
+        return ok, note
 
     def execute_revive(self) -> tuple[bool, str]:
         if self.last_teleport_norm is not None:
@@ -272,6 +319,8 @@ class V3SkillExecutor:
         )
         if res.success:
             self.teleported_for_track = False
+            self._last_marker_dist = None
+            self._saw_enemy_hp = False
         return res.success, res.note
 
     def _load_template(self, monster: str) -> np.ndarray | None:
@@ -295,10 +344,36 @@ class V3SkillExecutor:
             self._sleep(0.03)
         self._sleep(0.50)
 
+    def _wait_track_map_open(self) -> bool:
+        """Poll briefly after clicking Track until World Map opens centered on target."""
+        dry_run = bool(getattr(self.driver, "dry_run", False))
+        if dry_run or self._sleep_override is not None:
+            post = self._cap()
+            if classify_hunt_screen(post) in ("world_map", "map_teleport_popup"):
+                self._save_snap("track_map", post)
+                return True
+            return False
+        deadline = time.monotonic() + 1.8
+        while time.monotonic() < deadline:
+            post = self._cap()
+            if classify_hunt_screen(post) in ("world_map", "map_teleport_popup"):
+                self._save_snap("track_map", post)
+                return True
+            self._sleep(0.25)
+        return False
+
     def execute_track(self, monster: str) -> tuple[bool, str]:
         name = monster.strip() or "深渊法师"
         img = self._cap()
         screen = classify_hunt_screen(img)
+        if screen in ("world_map", "map_teleport_popup"):
+            if self.tracked_monster == name and not self.teleported_for_track:
+                self._missing_marker_ticks = 0
+                return True, f"已处于大地图，直接传送追踪「{name}」"
+            self.primitives.press_key("m", count=1)
+            self._sleep(0.8)
+            img = self._cap()
+            screen = classify_hunt_screen(img)
         if screen == "paimon_menu":
             self.primitives.press_key("esc", count=1)
             self._sleep(0.8)
@@ -334,15 +409,23 @@ class V3SkillExecutor:
                     self.primitives.click_ui(750, 780, button="left")
                     self._sleep(0.45)
                     self.primitives.click_ui(750, 780, button="left")
-                    self._sleep(1.15)
+                    self._sleep(0.95)
+                    map_ok = self._wait_track_map_open()
                     self.tracked_monster = name
                     self.teleported_for_track = False
-                    return True, f"已重新追踪「{name}」并居中打开大地图"
+                    self._missing_marker_ticks = 0
+                    self._last_marker_dist = None
+                    self._saw_enemy_hp = False
+                    return True, f"已重新追踪「{name}」并居中打开大地图 (map={map_ok})"
                 self.primitives.click_ui(750, 780, button="left")
-                self._sleep(1.15)
+                self._sleep(0.95)
+                map_ok = self._wait_track_map_open()
                 self.tracked_monster = name
                 self.teleported_for_track = False
-                return True, f"已点击追踪「{name}」"
+                self._missing_marker_ticks = 0
+                self._last_marker_dist = None
+                self._saw_enemy_hp = False
+                return True, f"已点击追踪「{name}」 (map={map_ok})"
 
             tp_match = match_handbook_monster_template(img, tpl) if tpl is not None and not matched_and_clicked else None
             if tp_match is not None:
@@ -387,6 +470,13 @@ class V3SkillExecutor:
         self._sleep(0.6)
         return False, f"未能在讨伐手册中找到「{name}」"
 
+    @staticmethod
+    def _is_rejected_map_popup(hdr: list[str]) -> tuple[bool, bool]:
+        """Return (is_rejected, is_custom_pin) for non-teleport World Map right-side panels."""
+        is_pin = any(k in line for line in hdr for k in ("标记", "总标记", "更改"))
+        is_domain = any("秘境" in line for line in hdr)
+        return (is_pin or is_domain, is_pin)
+
     def execute_teleport(self, max_attempts: int = 6) -> tuple[bool, str]:
         img = self._cap()
         screen = classify_hunt_screen(img)
@@ -411,12 +501,19 @@ class V3SkillExecutor:
 
             if cur_screen == "map_teleport_popup":
                 hdr = read_map_popup_header(cur, self.ocr)
-                if any("秘境" in line for line in hdr):
-                    self._emit(f"跳过秘境入口弹窗 ({hdr})")
+                rejected, is_pin = self._is_rejected_map_popup(hdr)
+                if rejected:
+                    self._emit(f"跳过非传送弹窗 ({hdr})")
                     if chosen_wp is not None:
                         self.failed_waypoints.append(chosen_wp)
-                    self.primitives.click_ui(500, 500, button="left")
+                    if is_pin:
+                        self.primitives.click_ui(977, 36, button="left")
+                    else:
+                        self.primitives.click_ui(500, 500, button="left")
                     self._sleep(0.45)
+                    if not zoomed:
+                        zoomed = True
+                        self._zoom_map(notches=10, direction=1)
                     continue
                 self._save_snap("tp_popup", cur)
                 self.primitives.click_ui(870, 932, button="left")
@@ -447,11 +544,18 @@ class V3SkillExecutor:
 
             if after_screen == "map_teleport_popup":
                 hdr = read_map_popup_header(after, self.ocr)
-                if any("秘境" in line for line in hdr):
-                    self._emit(f"锚点 ({wx},{wy}) 实为秘境 ({hdr})，加入黑名单并换点")
+                rejected, is_pin = self._is_rejected_map_popup(hdr)
+                if rejected:
+                    self._emit(f"锚点 ({wx},{wy}) 非安全传送锚点 ({hdr})，加入黑名单并换点")
                     self.failed_waypoints.append((wx, wy))
-                    self.primitives.click_ui(500, 500, button="left")
+                    if is_pin:
+                        self.primitives.click_ui(977, 36, button="left")
+                    else:
+                        self.primitives.click_ui(500, 500, button="left")
                     self._sleep(0.45)
+                    if not zoomed:
+                        zoomed = True
+                        self._zoom_map(notches=10, direction=1)
                     continue
                 self._save_snap("tp_popup", after)
                 self.primitives.click_ui(870, 932, button="left")
@@ -494,6 +598,9 @@ class V3SkillExecutor:
             return False, "传送后等待返回大世界超时"
         self.last_teleport_norm = chosen_wp
         self.teleported_for_track = True
+        self._missing_marker_ticks = 0
+        self._last_marker_dist = None
+        self._saw_enemy_hp = False
         return True, f"已安全传送至锚点 {chosen_wp}"
 
     def _zoom_map(self, notches: int = 8, direction: int = -1) -> None:

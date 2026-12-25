@@ -18,6 +18,7 @@ class CombatStepper:
         self._profile: CombatProfile | None = None
         self._step_idx = 0
         self._step_remaining_sec = 0.0
+        self._attack_burst_remaining = 0.0
         self._active_epoch: int | None = None
         self._current_slot = 1
         self.cycles_completed = 0
@@ -32,6 +33,7 @@ class CombatStepper:
     def reset(self) -> None:
         self._step_idx = 0
         self._step_remaining_sec = 0.0
+        self._attack_burst_remaining = 0.0
         self._active_epoch = None
 
     def _ensure_profile(self) -> CombatProfile:
@@ -75,6 +77,19 @@ class CombatStepper:
         self._step_remaining_sec -= max(0.0, float(dt_sec))
         if self._step_remaining_sec > 0.0:
             return None
+
+        if self._attack_burst_remaining > 0.0:
+            step_dt = max(0.25, float(dt_sec))
+            self._attack_burst_remaining = max(0.0, self._attack_burst_remaining - step_dt)
+            self._step_remaining_sec = 0.25
+            return MotionIntent(
+                epoch_id=epoch_id,
+                base_frame_ts=now,
+                source="combat",
+                ttl_sec=0.3,
+                click_norm_xy=(500, 500),
+                click_button="left",
+            )
 
         alive = set(world_state.alive_party_slots) if world_state.alive_party_slots else {1, 2, 3, 4}
         attempts = 0
@@ -133,13 +148,19 @@ class CombatStepper:
             if step.action in ("attack", "charge"):
                 self.steps_started += 1
                 dur = float(step.duration) if step.duration > 0 else max(0.25, 0.2 * max(1, step.count))
-                self._step_remaining_sec = max(0.2, dur + float(step.wait_after))
                 yaw_rate = (float(step.spin_deg) / dur) if dur > 0 and abs(step.spin_deg) > 1e-3 else 0.0
+                if step.action == "attack" and dur > 0.35:
+                    self._attack_burst_remaining = max(0.0, dur - 0.25)
+                    self._step_remaining_sec = 0.25
+                    ttl = 0.3
+                else:
+                    self._step_remaining_sec = max(0.2, dur + float(step.wait_after))
+                    ttl = max(0.3, self._step_remaining_sec)
                 return MotionIntent(
                     epoch_id=epoch_id,
                     base_frame_ts=now,
                     source="combat",
-                    ttl_sec=max(0.3, self._step_remaining_sec),
+                    ttl_sec=ttl,
                     yaw_rate_dps=yaw_rate,
                     click_norm_xy=(500, 500),
                     click_button="left",

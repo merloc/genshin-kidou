@@ -279,6 +279,35 @@ def _has_party_hp_bar(hsv_frame: np.ndarray, y1_ratio: float, y2_ratio: float) -
     return has_dark_above or has_dark_below
 
 
+def _has_faded_party_hp_bar(hsv_frame: np.ndarray, y1_ratio: float, y2_ratio: float) -> bool:
+    """Detect a translucent (~35% opacity) lime-green mini HP bar left visible when HUD fades."""
+    h, w = hsv_frame.shape[:2]
+    ry1, ry2 = int(h * y1_ratio), int(h * y2_ratio)
+    rx1, rx2 = int(w * 0.876), int(w * 0.918)
+    roi = hsv_frame[ry1:ry2, rx1:rx2]
+    if roi.size == 0:
+        return False
+    fm = (
+        (roi[:, :, 0] >= 36)
+        & (roi[:, :, 0] <= 54)
+        & (roi[:, :, 1] >= 45)
+        & (roi[:, :, 2] >= 75)
+    )
+    if not np.any(fm):
+        return False
+    min_run = max(16, int(round(28 * (w / 1280.0))))
+    for row in fm:
+        cur = 0
+        for val in row:
+            if val:
+                cur += 1
+                if cur >= min_run:
+                    return True
+            else:
+                cur = 0
+    return False
+
+
 def count_dead_party_members(frame_bgr: np.ndarray) -> int:
     """Estimate number of dead party members on an overworld frame via right-side mini HP bars."""
     if frame_bgr is None or frame_bgr.size == 0:
@@ -304,10 +333,14 @@ def count_dead_party_members(frame_bgr: np.ndarray) -> int:
     bands = [(0.265, 0.295), (0.352, 0.382), (0.438, 0.468), (0.524, 0.554)]
     alive_off_field = sum(1 for y1, y2 in bands if _has_party_hp_bar(hsv, y1, y2))
     dead = max(0, 3 - alive_off_field)
-    # While climbing/gliding, Genshin fades the right-side party HUD to ~35% opacity so all
-    # off-field bars temporarily disappear behind the sky/cliff (seen on diag_idle.jpg).
-    if dead >= 2 and is_gliding_or_climbing(frame_bgr):
-        return 0
+    if dead >= 2:
+        # While climbing/gliding/camera-fading, Genshin fades the right-side party HUD to ~35%
+        # opacity so strict bars disappear while translucent lime-green runs remain (44..48 px).
+        if is_gliding_or_climbing(frame_bgr):
+            return 0
+        faded_alive = sum(1 for y1, y2 in bands if _has_faded_party_hp_bar(hsv, y1, y2))
+        if faded_alive >= 2:
+            return 0
     return dead
 
 

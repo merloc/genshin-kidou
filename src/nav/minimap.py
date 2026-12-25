@@ -41,43 +41,124 @@ def _radial_mask(h: int, w: int, inner_ratio: float, outer_ratio: float) -> np.n
     return mask.astype(np.uint8) * 255
 
 
-def detect_player_heading(minimap_bgr: np.ndarray) -> float | None:
-    """Detect player cyan-blue directional arrow heading angle (0=N, 90=E, 180=S, 270=W)."""
+def detect_camera_cone_heading(
+    minimap_bgr: np.ndarray,
+    min_peak: float = 100.0,
+    min_snr: float = 3.5,
+) -> float | None:
+    """Detect Genshin's 90-degree white minimap camera FOV cone bearing [0, 360) from a single frame.
+
+    Matches the sharp rising (+v, -s) edge at (theta - 45 deg) and falling edge at (theta + 45 deg)
+    across radial rings r=18..0.72*r_half. Immune to 120-degree equilateral chevron flips.
+    """
     if minimap_bgr is None or minimap_bgr.size == 0:
         return None
+    h, w = minimap_bgr.shape[:2]
+    r_half = 0.5 * min(h, w)
+    r_max = int(r_half * 0.72)
+    if r_max <= 20:
+        return None
+    cx = (w - 1) / 2.0
+    cy = (h - 1) / 2.0
+    hsv = cv2.cvtColor(minimap_bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
+    v = hsv[:, :, 2]
+    s = hsv[:, :, 1]
+    rs = np.arange(18, r_max, 2, dtype=np.float32)
+    rads = np.radians(np.arange(360, dtype=np.float32))
+    px = np.clip(np.round(cx + rs[:, None] * np.sin(rads)[None, :]).astype(np.int32), 0, w - 1)
+    py = np.clip(np.round(cy + rs[:, None] * (-np.cos(rads))[None, :]).astype(np.int32), 0, h - 1)
+    vp = v[py, px]
+    sp = s[py, px]
+    r_scores = np.zeros(360, dtype=np.float32)
+    for ri in range(vp.shape[0]):
+        row = vp[ri] - 0.30 * sp[ri]
+        in_mean = (np.roll(row, -2) + np.roll(row, -4) + np.roll(row, -6)) / 3.0
+        out_mean = (np.roll(row, 2) + np.roll(row, 4) + np.roll(row, 6)) / 3.0
+        el = np.roll(in_mean - out_mean, 45)
+        er = np.roll(out_mean - in_mean, -45)
+        r_scores += np.clip(np.minimum(el, er), 0.0, 45.0)
+    ext = np.concatenate([r_scores, r_scores, r_scores])
+    sm = np.convolve(ext, np.ones(7, dtype=np.float32) / 7.0, mode="same")[360:720]
+    best = int(np.argmax(sm))
+    peak = float(sm[best])
+    med = float(np.median(sm))
+    snr = peak / max(1.0, med)
+    if peak < min_peak or snr < min_snr:
+        return None
+    return float(best)
+
+
+def detect_player_heading(minimap_bgr: np.ndarray) -> float | None:
+    """Detect player/camera heading angle (0=N, 90=E, 180=S, 270=W).
+
+    Prefers the crisp 90-degree white camera FOV cone on real Genshin minimaps (zero 120-deg flip)
+    and falls back to the tight centered cyan arrow detector (for synthetic/no-cone frames).
+    """
+    if minimap_bgr is None or minimap_bgr.size == 0:
+        return None
+    cone = detect_camera_cone_heading(minimap_bgr)
+    if cone is not None:
+        return cone
     h, w = minimap_bgr.shape[:2]
     cx = (w - 1) / 2.0
     cy = (h - 1) / 2.0
 
-    # Central circular mask: r <= 0.24 * min(h, w) == 0.48 * r_half
-    center_mask = _radial_mask(h, w, 0.0, 0.48)
+    # Tight central circular mask around the player arrow (r <= 0.25 * r_half)
+    # to avoid catching nearby blue teleport waypoints or rivers at r ~ 35-40px.
+    center_mask = _radial_mask(h, w, 0.0, 0.25)
     hsv = cv2.cvtColor(minimap_bgr, cv2.COLOR_BGR2HSV)
-    cyan_mask = cv2.inRange(hsv, (82, 100, 140), (118, 255, 255))
+    cyan_mask = cv2.inRange(hsv, (82, 150, 165), (118, 255, 255))
     mask = cv2.bitwise_and(cyan_mask, center_mask)
 
-    ys, xs = np.nonzero(mask)
-    if len(xs) < 8:
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    if num_labels <= 1:
+        return None
+    best_lbl = max(range(1, num_labels), key=lambda i: int(stats[i, cv2.CC_STAT_AREA]))
+    if int(stats[best_lbl, cv2.CC_STAT_AREA]) < 8:
         return None
 
-    dxs = xs.astype(np.float64) - cx
-    dys = ys.astype(np.float64) - cy
-    dists = np.hypot(dxs, dys)
+    ys, xs = np.nonzero(labels == best_lbl)
+    acx = float(xs.mean())
+    acy = float(ys.mean())
+    dxs = xs.astype(np.float64) - acx
+    dys = ys.astype(np.float64) - acy
 
-    # Use the farthest pixel cluster (within 2.5px of max radius) as the arrow tip,
-    # falling back to top 10% farthest pixels if the tip is broad.
+    # Use cv2.minEnclosingTriangle on the arrow blob: the vertex with the smallest
+    # interior angle is the arrowhead tip (immune to wide chevron tail wings).
+    if len(xs) >= 12:
+        try:
+            pts = np.column_stack([xs, ys]).astype(np.float32)
+            _area, tri = cv2.minEnclosingTriangle(pts)
+            if tri is not None:
+                tri_pts = tri.reshape(3, 2)
+                best_ang = 999.0
+                tip_dx = 0.0
+                tip_dy = 0.0
+                for k in range(3):
+                    a = tri_pts[k]
+                    v1 = tri_pts[(k + 1) % 3] - a
+                    v2 = tri_pts[(k + 2) % 3] - a
+                    denom = float(np.linalg.norm(v1) * np.linalg.norm(v2))
+                    if denom <= 1e-6:
+                        continue
+                    cos_v = max(-1.0, min(1.0, float(np.dot(v1, v2) / denom)))
+                    int_ang = math.degrees(math.acos(cos_v))
+                    if int_ang < best_ang:
+                        best_ang = int_ang
+                        tip_dx = float(a[0]) - acx
+                        tip_dy = float(a[1]) - acy
+                if math.hypot(tip_dx, tip_dy) >= 1.5:
+                    return vector_to_bearing_deg(tip_dx, tip_dy)
+        except Exception:
+            pass
+
+    dists = np.hypot(dxs, dys)
     max_dist = float(dists.max())
-    tip_mask = dists >= max(0.0, max_dist - 2.5)
-    if int(tip_mask.sum()) >= 3:
-        tip_dx = float(dxs[tip_mask].mean())
-        tip_dy = float(dys[tip_mask].mean())
-    else:
-        tip_count = max(3, int(math.ceil(len(dists) * 0.10)))
-        tip_idx = np.argpartition(dists, -tip_count)[-tip_count:]
-        tip_dx = float(dxs[tip_idx].mean())
-        tip_dy = float(dys[tip_idx].mean())
+    tip_mask = dists >= max(0.0, max_dist - 2.0)
+    tip_dx = float(dxs[tip_mask].mean())
+    tip_dy = float(dys[tip_mask].mean())
     if math.hypot(tip_dx, tip_dy) < 1.5:
         return None
-
     return vector_to_bearing_deg(tip_dx, tip_dy)
 
 
@@ -159,7 +240,7 @@ def detect_monster_badge_marker(
     # Pass 1: dark-navy disc interior + white outer rim (immune to ▲/▼ arrows and touching cliffs)
     dark_navy = cv2.inRange(hsv, np.array([85, 5, 15]), np.array([165, 165, 125]))
     dark_closed = cv2.morphologyEx(dark_navy, cv2.MORPH_CLOSE, k3)
-    ring_inner = _radial_mask(h, w, 0.22, 0.94)
+    ring_inner = _radial_mask(h, w, 0.08, 0.94)
     dn_contours, _ = cv2.findContours(
         cv2.bitwise_and(dark_closed, ring_inner), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
     )
@@ -181,6 +262,8 @@ def detect_monster_badge_marker(
         (mx, my), r = cv2.minEnclosingCircle(cnt)
         if r < 6.5 * scale_lin or r > 13.0 * scale_lin:
             continue
+        if _is_excluded_minimap_corner(float(mx), float(my), w, h):
+            continue
         d = np.sqrt((xx - mx) ** 2 + (yy - my) ** 2)
         rim = (d >= r - 0.5) & (d <= r + 2.2 * scale_lin)
         if int(rim.sum()) < 14:
@@ -201,13 +284,56 @@ def detect_monster_badge_marker(
                 area=area,
             )
 
+    # Pass 1b: FOV-cone-washed indigo monster badge (white 90° camera cone raises V to ~103..165)
+    if best_det is None:
+        washed = cv2.inRange(hsv, np.array([102, 18, 45]), np.array([155, 165, 165]))
+        washed_closed = cv2.morphologyEx(washed, cv2.MORPH_CLOSE, k3)
+        w_contours, _ = cv2.findContours(
+            cv2.bitwise_and(washed_closed, ring_inner), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        )
+        white_px_strict = (hsv[:, :, 1] <= 80) & (hsv[:, :, 2] >= 180)
+        for cnt in w_contours:
+            area = float(cv2.contourArea(cnt))
+            if area < 110.0 * scale_area or area > 420.0 * scale_area:
+                continue
+            perim = float(cv2.arcLength(cnt, True))
+            if perim <= 1e-6:
+                continue
+            circularity = 4.0 * math.pi * area / (perim * perim)
+            if circularity < 0.65:
+                continue
+            (mx, my), r = cv2.minEnclosingCircle(cnt)
+            if r < 6.5 * scale_lin or r > 13.0 * scale_lin:
+                continue
+            if _is_excluded_minimap_corner(float(mx), float(my), w, h):
+                continue
+            d = np.sqrt((xx - mx) ** 2 + (yy - my) ** 2)
+            rim = (d >= r - 0.5) & (d <= r + 2.2 * scale_lin)
+            if int(rim.sum()) < 14:
+                continue
+            rim_white_ratio = float(white_px_strict[rim].mean())
+            if rim_white_ratio < 0.30:
+                continue
+            score = area * circularity * rim_white_ratio
+            if score > best_score:
+                best_score = score
+                dx = float(mx) - cx
+                dy = float(my) - cy
+                best_det = MarkerDetection(
+                    angle_deg=vector_to_bearing_deg(dx, dy),
+                    norm_dist=math.hypot(dx, dy) / max(1.0, r_half),
+                    pixel_x=float(mx),
+                    pixel_y=float(my),
+                    area=area,
+                )
+
     if best_det is not None or not allow_fallback:
         return best_det
 
     # Pass 2: fallback white-ring contour detector (handles synthetic/non-navy badges)
     white = cv2.inRange(hsv, np.array([0, 0, 175]), np.array([180, 75, 255]))
     white_bridged = cv2.dilate(white, k3, iterations=1)
-    ring_mask = _radial_mask(h, w, 0.22, 0.96)
+    ring_mask = _radial_mask(h, w, 0.08, 0.96)
     masked = cv2.bitwise_and(white_bridged, ring_mask)
     contours, _ = cv2.findContours(masked, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
