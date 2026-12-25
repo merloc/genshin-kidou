@@ -110,6 +110,7 @@ ASK_BGI path="<file.json>"
 
 Rules:
 - Prefer semantic UI labels (e.g. UI_CLICK "冒险之证讨伐标签", UI_CLICK "传送") over guessing raw pixels.
+- Right-side [F] interaction prompts in the overworld (e.g. flowers, drops, chests, Statues) MUST be triggered with `KEY f` or `APPROACH`, NEVER `UI_CLICK`. Reserve `UI_CLICK` strictly for 2D menus, maps, and modal dialogs.
 - If depth bottom_cliff < 0.30, steer or bias away from the cliff.
 - If revive_modal_open=True, output KEY esc.
 - If enemy_hp_present=True, output COMBAT mode=engage ttl=8.0.

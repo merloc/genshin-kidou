@@ -48,6 +48,7 @@ DEFAULT_GENSHIN_LEXICON: tuple[str, ...] = (
     "传送",
     "追踪",
     "停止追踪",
+    "七天神像",
 )
 
 
