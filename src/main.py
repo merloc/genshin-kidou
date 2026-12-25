@@ -942,6 +942,226 @@ def cmd_calibrate_mouse(
         safety.stop_hotkey_listener()
 
 
+def cmd_agent(
+    cfg: AppConfig,
+    goal: str,
+    backend_name: str | None,
+    profile_name: str | None,
+    max_cost: float,
+    max_steps: int,
+    max_duration_sec: float,
+    dry_run: bool,
+    fullscreen: bool,
+    skip_admin_check: bool,
+    enable_hud: bool,
+    enable_barge_in: bool,
+) -> int:
+    import numpy as np
+    from src.bridge.bgi_http_server import BgiBridgeServer
+    from src.runtime.bus import RuntimeBus
+    from src.runtime.engine import AgentRuntime
+    from src.s0.capture_thread import CaptureThread, make_synthetic_captured_frame
+    from src.s0.combat_stepper import CombatStepper
+    from src.s0.event_recorder import EventFlywheelRecorder
+    from src.s0.preemption import HumanOverrideHook
+    from src.s0.servo import ServoController
+    from src.s1.depth import DepthObstacleEstimator
+    from src.s1.detector import TargetDetector
+    from src.s1.grounding import UIGrounder
+    from src.s1.ocr import PickupOCR
+    from src.s1.perception import S1PerceptionThread
+    from src.s1.visual_servo import VisualServo
+    from src.s1.vram_guard import VramWatchdog
+    from src.s2.knowledge import MaterialKnowledgeBase
+    from src.s2.quasi_stream import QuasiStreamBrain
+
+    if not dry_run and not skip_admin_check and not is_admin():
+        console.print("[bold red]错误：v3.0 agent 实机运行需要管理员权限，或使用 --dry-run。[/bold red]")
+        return 1
+
+    target_backend_name = (backend_name or cfg.s2.primary_verify_backend or cfg.active_backend).strip()
+    backend_cfg = cfg.get_backend(target_backend_name)
+    bus = RuntimeBus()
+    safety = SafetyGuard(stop_key=cfg.control.emergency_stop_key)
+    driver = WinInputDriver(safety=safety, dry_run=dry_run)
+    recorder = EventFlywheelRecorder(cfg.flywheel, project_root=cfg.project_root)
+
+    hud: HudOverlay | None = None
+    if enable_hud:
+        hud = HudOverlay(
+            hud_config=cfg.hud,
+            task_title=f"v3 Agent · {goal[:16]}",
+            backend_label=f"{backend_cfg.name}:{backend_cfg.model}",
+            stop_key=cfg.control.emergency_stop_key,
+            enable_barge_in=enable_barge_in,
+            on_user_message=lambda msg: bus.post_user_message(msg),
+        )
+        hud.start()
+
+    bridge: BgiBridgeServer | None = None
+    if cfg.bgi_bridge.enabled:
+        bridge = BgiBridgeServer(
+            host=cfg.bgi_bridge.host,
+            port=cfg.bgi_bridge.port,
+            on_lock_change=lambda locked, note: bus.set_bgi_locked(locked, note),
+        )
+        bridge.start()
+
+    frame_provider = None
+    if dry_run:
+        synth = np.full((cfg.game.target_height, cfg.game.target_width, 3), 100, dtype=np.uint8)
+        frame_provider = lambda: make_synthetic_captured_frame(synth, title="DryRun")  # noqa: E731
+    else:
+        focus_game_window(cfg.game.window_titles)
+
+    cap_thread = CaptureThread(
+        bus=bus,
+        game_config=cfg.game,
+        fps=cfg.runtime.capture_fps,
+        fallback_fullscreen=fullscreen,
+        frame_provider=frame_provider,
+        on_frame=recorder.record_frame,
+    )
+    hook = HumanOverrideHook(
+        bus=bus,
+        safety=safety,
+        mouse_preempt_px=cfg.s0.mouse_preempt_px,
+        cooldown_sec=cfg.s0.override_cooldown_sec,
+        enabled=cfg.s0.human_override_enabled and not dry_run,
+        on_override=lambda trig, meta: recorder.trigger(trig, meta),
+    )
+    servo = ServoController(
+        bus=bus,
+        driver=driver,
+        s0_config=cfg.s0,
+        hz=cfg.runtime.servo_hz,
+        preemption_hook=hook,
+        on_action=recorder.record_intent,
+    )
+    stepper = CombatStepper(
+        profiles_dir=cfg.combat_profiles_path,
+        profile_name=profile_name or cfg.combat.default_profile,
+    )
+    ocr = PickupOCR(enabled=cfg.s1.enable_ocr)
+    depth = DepthObstacleEstimator(enabled=cfg.s1.enable_depth)
+    detector = TargetDetector(
+        enabled=cfg.s1.enable_detector,
+        low_conf_min=cfg.flywheel.low_conf_min,
+    )
+    grounder = UIGrounder(templates_dir=cfg.project_root / "assets" / "templates" / "monsters")
+    vram_guard = VramWatchdog(min_free_gb=cfg.s1.vram_min_free_gb)
+    s1 = S1PerceptionThread(
+        bus=bus,
+        game_config=cfg.game,
+        servo_logic=VisualServo(combat_stepper=stepper, ocr=ocr, grounder=grounder),
+        ocr=ocr,
+        depth=depth,
+        detector=detector,
+        vram_guard=vram_guard,
+        flywheel_recorder=recorder,
+        hz=cfg.runtime.s1_hz,
+    )
+
+    brain_client = None if dry_run else VLMBrainClient(backend_cfg)
+    infer_fn = (lambda _imgs, _p: ("NOOP", 0, 0, 0.01)) if dry_run else None
+    s2 = QuasiStreamBrain(
+        bus=bus,
+        s2_config=cfg.s2,
+        goal_text=goal,
+        backend_config=backend_cfg,
+        brain_client=brain_client,
+        knowledge=MaterialKnowledgeBase(cfg.routes_path),
+        max_cost_cny=max_cost,
+        max_steps=max_steps,
+        infer_fn=infer_fn,
+        on_command=lambda cmd: (
+            hud.update(mode_badge="VLM", last_action=f"{cmd.op}: {cmd.raw[:60]}")
+            if hud is not None
+            else None
+        ),
+        on_bgi_request=(lambda path: bool(bridge.enqueue(path))) if bridge is not None else None,
+    )
+
+    runtime = AgentRuntime(
+        bus=bus,
+        capture_thread=cap_thread,
+        servo_controller=servo,
+        preemption_hook=hook,
+        flywheel_recorder=recorder,
+        s1_thread=s1,
+        s2_stream=s2,
+        hud=hud,
+    )
+    safety.start_hotkey_listener()
+    try:
+        summary = runtime.run_until_done(
+            max_duration_sec=max_duration_sec,
+            stop_check=lambda: safety.stop_event.is_set(),
+        )
+        console.print(
+            Panel(
+                f"backend={backend_cfg.name}:{backend_cfg.model} | reason={summary.stop_reason}\n"
+                f"elapsed={summary.elapsed_sec:.2f}s | epoch={summary.final_epoch} | "
+                f"dropped_stale={summary.dropped_stale_count} | preempts={summary.preempt_count}\n"
+                f"pickups={summary.pickup_count} | flywheel_clips={summary.flywheel_clips_saved} | "
+                f"cost=¥{s2.cost_tracker.total_cost_cny:.4f}",
+                title="v3.0 Agent 运行摘要",
+            )
+        )
+        return 0
+    finally:
+        driver.release_all()
+        safety.stop_hotkey_listener()
+        if bridge is not None:
+            bridge.stop()
+        if hud is not None:
+            hud.stop()
+
+
+def cmd_bgi_bridge(cfg: AppConfig, host: str | None, port: int | None) -> int:
+    from src.bridge.bgi_http_server import BgiBridgeServer
+
+    server = BgiBridgeServer(
+        host=host or cfg.bgi_bridge.host,
+        port=port or cfg.bgi_bridge.port,
+    )
+    server.start()
+    console.print(
+        f"[bold green]BetterGI Bridge 已启动[/bold green]: http://{server.host}:{server.port} (Ctrl+C 停止)"
+    )
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.stop()
+    return 0
+
+
+def cmd_flywheel_export(
+    cfg: AppConfig,
+    clips_dir: str | None,
+    out_dir: str,
+    classes_csv: str,
+) -> int:
+    from src.s1.flywheel_tools import export_yolo_dataset, summarize_clips
+
+    cdir = Path(clips_dir) if clips_dir else (cfg.project_root / cfg.flywheel.output_dir)
+    odir = Path(out_dir)
+    classes = [x.strip() for x in classes_csv.split(",") if x.strip()]
+    summ = summarize_clips(cdir)
+    yaml_path = export_yolo_dataset(cdir, odir, class_names=classes or None)
+    console.print(
+        Panel(
+            f"clips={summ['total_clips']} frames={summ['total_frames']} by_trigger={summ['by_trigger']}\n"
+            f"YOLO data.yaml: {yaml_path}",
+            title="S1 数据飞轮导出完成",
+        )
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kidou", description="genshin-kidou CLI")
     parser.add_argument("--config", default=None, help="config.yaml 路径（默认当前目录）")
@@ -1040,6 +1260,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_cal.add_argument("--dry-run", action="store_true", help="仅模拟标定流程")
     p_cal.add_argument("--skip-admin-check", action="store_true", help="跳过管理员权限拦截")
     p_cal.add_argument("--no-save", action="store_true", help="不写入 config.local.yaml")
+
+    p_agent = sub.add_parser("agent", help="启动 v3.0 异步 S2(准流式)+S1+S0 闭环（默认优先验证本地 ollama）")
+    p_agent.add_argument("--goal", required=True, help="自然语言任务目标（如: 收集 10 朵清心）")
+    p_agent.add_argument("--backend", default=None, help="S2 后端（默认读取 config.yaml s2.primary_verify_backend=ollama）")
+    p_agent.add_argument("--profile", default=None, help="本地战斗配队名")
+    p_agent.add_argument("--max-cost", type=float, default=2.0, help="预算上限（人民币）")
+    p_agent.add_argument("--max-steps", type=int, default=80, help="最大 S2 决策步数")
+    p_agent.add_argument("--max-duration", type=float, default=300.0, help="最长运行秒数")
+    p_agent.add_argument("--dry-run", action="store_true", help="离线演练不发键鼠不调网络")
+    p_agent.add_argument("--fullscreen", action="store_true", help="未启动原神时回退截取主屏幕")
+    p_agent.add_argument("--skip-admin-check", action="store_true", help="跳过管理员权限拦截")
+    p_agent.add_argument("--hud", action="store_true", help="启用 v3 置顶透明 HUD")
+    p_agent.add_argument("--barge-in", action="store_true", help="在 HUD 上启用实时插话输入框")
+
+    p_bgi = sub.add_parser("bgi-bridge", help="启动可选 BetterGI 本地 HTTP 互斥任务队列服务")
+    p_bgi.add_argument("--host", default=None, help="监听地址（默认 127.0.0.1）")
+    p_bgi.add_argument("--port", type=int, default=None, help="监听端口（默认 18765）")
+
+    p_fw = sub.add_parser("flywheel-export", help="汇总飞轮难例切片并导出 Ultralytics YOLO 数据集")
+    p_fw.add_argument("--clips-dir", default=None, help="切片目录（默认 logs/flywheel）")
+    p_fw.add_argument("--out-dir", default="logs/yolo_dataset", help="导出目录")
+    p_fw.add_argument("--classes", default="", help="逗号分隔的类别名")
 
     return parser
 
@@ -1150,6 +1392,30 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             skip_admin_check=args.skip_admin_check,
             save=not args.no_save,
+        )
+    if args.command == "agent":
+        return cmd_agent(
+            cfg,
+            goal=args.goal,
+            backend_name=args.backend,
+            profile_name=args.profile,
+            max_cost=args.max_cost,
+            max_steps=args.max_steps,
+            max_duration_sec=args.max_duration,
+            dry_run=args.dry_run,
+            fullscreen=args.fullscreen,
+            skip_admin_check=args.skip_admin_check,
+            enable_hud=args.hud,
+            enable_barge_in=args.barge_in,
+        )
+    if args.command == "bgi-bridge":
+        return cmd_bgi_bridge(cfg, host=args.host, port=args.port)
+    if args.command == "flywheel-export":
+        return cmd_flywheel_export(
+            cfg,
+            clips_dir=args.clips_dir,
+            out_dir=args.out_dir,
+            classes_csv=args.classes,
         )
     return 0
 

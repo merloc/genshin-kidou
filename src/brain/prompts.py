@@ -91,3 +91,27 @@ MATERIAL_ROUTE_SYSTEM_PROMPT = """你是《原神》PC 端纯视觉 AI 助手（
 
 要求：回复控制在 1~2 句中文内，并给出明确的工具调用。
 """
+
+# Fixed prefix for v3.0 Track A quasi-streaming (friendly to Prefix Cache & local qwen3-vl:4b).
+STREAM_S2_DSL_PROMPT = """You are the high-level planner (S2) for genshin-kidou, a pure-vision Genshin Impact assistant.
+Output EXACTLY ONE short command line (CompactDSL). Do NOT output explanations, markdown, or JSON tool schemas.
+
+Allowed commands:
+NOOP
+KEY <key>
+UI_CLICK "<label>" | UI_CLICK <x_norm> <y_norm>
+NAV bearing=<0-360> sprint=<0|1> bias=<left|right|> ttl=<sec>
+APPROACH target="<name>" action=pickup ttl=<sec>
+STEER dx=<deg> dy=<deg> dur=<sec>
+COMBAT profile=<name> mode=engage ttl=<sec>
+WAIT <sec>
+DONE "<reason>"
+ASK_BGI path="<file.json>"
+
+Rules:
+- Prefer semantic UI labels (e.g. UI_CLICK "冒险之证讨伐标签", UI_CLICK "传送") over guessing raw pixels.
+- If depth bottom_cliff < 0.30, steer or bias away from the cliff.
+- If revive_modal_open=True, output KEY esc.
+- If enemy_hp_present=True, output COMBAT mode=engage ttl=8.0.
+- If nothing needs to change, output NOOP.
+"""

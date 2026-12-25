@@ -33,6 +33,7 @@ _BADGE_COLORS = {
     "COMBAT": "#F97316",
     "VLM": "#A78BFA",
     "ALERT": "#FACC15",
+    "PREEMPTED": "#FB7185",
     "STOPPED": "#EF4444",
 }
 
@@ -65,6 +66,11 @@ class HudSnapshot:
     alert_expires_at: float = 0.0
     history: list[str] = field(default_factory=list)
     click_marker: tuple[int, int, str, float] | None = None
+    epoch_id: int = 1
+    s1_fps: float = 0.0
+    pickup_count: int = 0
+    preempted: bool = False
+    vram_free_gb: float | None = None
 
 
 def _apply_win32_click_through(hwnd: int) -> bool:
@@ -108,11 +114,15 @@ class HudOverlay:
         stop_key: str = "F12",
         window_rect_provider: Callable[[], WindowRect] | None = None,
         headless: bool = False,
+        enable_barge_in: bool = False,
+        on_user_message: Callable[[str], None] | None = None,
     ) -> None:
         self.hud_config = hud_config
         self.stop_key = stop_key.upper()
         self.window_rect_provider = window_rect_provider or get_primary_monitor_rect
         self.headless = headless
+        self.enable_barge_in = bool(enable_barge_in)
+        self.on_user_message = on_user_message
 
         self._lock = threading.Lock()
         self._queue: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
@@ -149,9 +159,16 @@ class HudOverlay:
                     "last_thought",
                     "vlm_calls",
                     "cost_cny",
+                    "epoch_id",
+                    "s1_fps",
+                    "pickup_count",
+                    "preempted",
+                    "vram_free_gb",
                 ):
                     if key in payload and payload[key] is not None:
                         setattr(self._state, key, payload[key])
+                if payload.get("preempted") and self._state.mode_badge not in ("STOPPED", "ALERT"):
+                    self._state.mode_badge = "PREEMPTED"
             elif cmd == "log":
                 msg = str(payload.get("msg", "")).strip()
                 if msg:
@@ -192,6 +209,11 @@ class HudOverlay:
         last_thought: str | None = None,
         vlm_calls: int | None = None,
         cost_cny: float | None = None,
+        epoch_id: int | None = None,
+        s1_fps: float | None = None,
+        pickup_count: int | None = None,
+        preempted: bool | None = None,
+        vram_free_gb: float | None = None,
     ) -> None:
         payload = {
             "task_title": task_title,
@@ -202,10 +224,26 @@ class HudOverlay:
             "last_thought": last_thought,
             "vlm_calls": vlm_calls,
             "cost_cny": cost_cny,
+            "epoch_id": epoch_id,
+            "s1_fps": s1_fps,
+            "pickup_count": pickup_count,
+            "preempted": preempted,
+            "vram_free_gb": vram_free_gb,
         }
         self._apply_command("update", payload)
         if not self.headless:
             self._queue.put(("update", payload))
+
+    def submit_user_message(self, text: str) -> bool:
+        """Forward a Barge-in command from HUD input bar (or tests) into S2/RuntimeBus."""
+        msg = str(text).strip()
+        if not msg:
+            return False
+        self.push_log(f"[插话] {msg}")
+        self.update(mode_badge="PREEMPTED", preempted=True, last_action=f"插话: {msg[:60]}")
+        if self.on_user_message is not None:
+            self.on_user_message(msg)
+        return True
 
     def push_log(self, message: str) -> None:
         payload = {"msg": message}
@@ -255,6 +293,11 @@ class HudOverlay:
                 alert_expires_at=self._state.alert_expires_at,
                 history=list(self._state.history),
                 click_marker=self._state.click_marker,
+                epoch_id=self._state.epoch_id,
+                s1_fps=self._state.s1_fps,
+                pickup_count=self._state.pickup_count,
+                preempted=self._state.preempted,
+                vram_free_gb=self._state.vram_free_gb,
             )
 
     def start(self) -> None:
@@ -331,11 +374,18 @@ class HudOverlay:
             root.geometry(self._compute_geometry(hud_w, hud_h))
 
             root.update_idletasks()
-            try:
-                hwnd = int(ctypes.windll.user32.GetParent(root.winfo_id())) or int(root.winfo_id())
-                _apply_win32_click_through(hwnd)
-            except Exception:
-                pass
+            if not self.enable_barge_in:
+                try:
+                    hwnd = int(ctypes.windll.user32.GetParent(root.winfo_id())) or int(root.winfo_id())
+                    _apply_win32_click_through(hwnd)
+                except Exception:
+                    pass
+            else:
+                try:
+                    hwnd = int(ctypes.windll.user32.GetParent(root.winfo_id())) or int(root.winfo_id())
+                    ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x00000011)
+                except Exception:
+                    pass
 
             # Header bar
             header = tk.Frame(root, bg=card_bg, padx=10, pady=6)
@@ -435,6 +485,27 @@ class HudOverlay:
             )
             footer_lbl.pack(fill="x", side="bottom")
 
+            if self.enable_barge_in:
+                entry_var = tk.StringVar()
+                entry = tk.Entry(
+                    root,
+                    textvariable=entry_var,
+                    bg="#0B1120",
+                    fg=fg,
+                    insertbackground=fg,
+                    font=("Microsoft YaHei UI", 9),
+                    relief="flat",
+                )
+                entry.pack(fill="x", side="bottom", padx=6, pady=(2, 2))
+
+                def _on_enter(_event: Any) -> None:
+                    txt = entry_var.get().strip()
+                    if txt:
+                        entry_var.set("")
+                        self.submit_user_message(txt)
+
+                entry.bind("<Return>", _on_enter)
+
             def _hide_reticle() -> None:
                 nonlocal reticle_win
                 if reticle_win is not None:
@@ -484,8 +555,12 @@ class HudOverlay:
                     text=snap.mode_badge,
                     bg=_BADGE_COLORS.get(snap.mode_badge, "#38BDF8"),
                 )
+                vram_txt = f"{snap.vram_free_gb:.1f}G" if snap.vram_free_gb is not None else "-"
                 meta_lbl.config(
-                    text=f"进度: {snap.progress}  |  VLM: {snap.vlm_calls}  |  ¥{snap.cost_cny:.4f}"
+                    text=(
+                        f"进度:{snap.progress} | E{snap.epoch_id} | S1:{snap.s1_fps:.0f}Hz | "
+                        f"拾取:{snap.pickup_count} | VRAM:{vram_txt} | ¥{snap.cost_cny:.4f}"
+                    )
                 )
                 action_lbl.config(text=f"动作: {snap.last_action}")
                 thought_lbl.config(text=f"思考: {snap.last_thought}" if snap.last_thought else "")
