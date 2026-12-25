@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import sys
+import time
 from pathlib import Path
 
 import cv2
@@ -915,13 +916,14 @@ def cmd_calibrate_mouse(
             )
         else:
             focus_game_window(cfg.game.window_titles)
-            capturer = ScreenCapturer(cfg.game)
+            time.sleep(0.4)
+            capturer = ScreenCapturer(cfg.game, prefer_dxcam=False)
             cal = MouseCalibrator(
                 capture_minimap=lambda: crop_minimap(
                     capturer.capture_game(fallback_fullscreen=False).target_bgr,
                     cfg.game.minimap_roi,
                 ),
-                move_mouse_rel=lambda dx, dy: driver.move_mouse_rel(dx, dy, steps=4, step_delay=0.01),
+                move_mouse_rel=lambda dx, dy: driver.move_mouse_rel(dx, dy, steps=12, step_delay=0.012),
             )
         result = cal.run()
         saved_msg = ""
@@ -1008,11 +1010,16 @@ def cmd_agent(
         bridge.start()
 
     frame_provider = None
+    agent_log_dir: Path | None = None
     if dry_run:
         synth = np.full((cfg.game.target_height, cfg.game.target_width, 3), 100, dtype=np.uint8)
         frame_provider = lambda: make_synthetic_captured_frame(synth, title="DryRun")  # noqa: E731
     else:
+        import datetime as _dt
+        agent_log_dir = cfg.logs_path / f"agent_{_dt.datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        agent_log_dir.mkdir(parents=True, exist_ok=True)
         focus_game_window(cfg.game.window_titles)
+        time.sleep(0.4)
 
     cap_thread = CaptureThread(
         bus=bus,
@@ -1062,6 +1069,17 @@ def cmd_agent(
         hz=cfg.runtime.s1_hz,
     )
 
+    def _on_s2_cmd(cmd: Any) -> None:
+        ws_now = bus.get_world_state()
+        heading_s = f"{ws_now.heading_deg:.0f}°" if ws_now and ws_now.heading_deg is not None else "-"
+        items_s = list(ws_now.interact_items) if ws_now else []
+        console.print(
+            f"[cyan][S2 E{cmd.epoch_id}][/cyan] op=[bold]{cmd.op}[/bold] raw={cmd.raw!r} "
+            f"| heading={heading_s} F={items_s} | cost=¥{s2.cost_tracker.total_cost_cny:.4f}"
+        )
+        if hud is not None:
+            hud.update(mode_badge="VLM", last_action=f"{cmd.op}: {cmd.raw[:60]}")
+
     brain_client = None if dry_run else VLMBrainClient(backend_cfg)
     infer_fn = (lambda _imgs, _p: ("NOOP", 0, 0, 0.01)) if dry_run else None
     s2 = QuasiStreamBrain(
@@ -1074,11 +1092,7 @@ def cmd_agent(
         max_cost_cny=max_cost,
         max_steps=max_steps,
         infer_fn=infer_fn,
-        on_command=lambda cmd: (
-            hud.update(mode_badge="VLM", last_action=f"{cmd.op}: {cmd.raw[:60]}")
-            if hud is not None
-            else None
-        ),
+        on_command=_on_s2_cmd,
         on_bgi_request=(lambda path: bool(bridge.enqueue(path))) if bridge is not None else None,
     )
 
@@ -1094,17 +1108,41 @@ def cmd_agent(
     )
     safety.start_hotkey_listener()
     try:
+        if agent_log_dir is not None:
+            try:
+                pre_cap = ScreenCapturer(cfg.game, prefer_dxcam=False).capture_game(
+                    fallback_fullscreen=fullscreen
+                )
+                cv2.imwrite(str(agent_log_dir / "before.jpg"), pre_cap.target_bgr)
+            except Exception:
+                pass
+        mid_saved = {"done": False}
+        t_live_start = time.monotonic()
+
+        def _stop_and_mid() -> bool:
+            if agent_log_dir is not None and not mid_saved["done"] and (time.monotonic() - t_live_start) >= (max_duration_sec * 0.5):
+                pkt_m = bus.get_latest_frame()
+                if pkt_m is not None:
+                    cv2.imwrite(str(agent_log_dir / "mid.jpg"), pkt_m.bgr)
+                    mid_saved["done"] = True
+            return safety.stop_event.is_set()
+
         summary = runtime.run_until_done(
             max_duration_sec=max_duration_sec,
-            stop_check=lambda: safety.stop_event.is_set(),
+            stop_check=_stop_and_mid,
         )
+        if agent_log_dir is not None:
+            pkt_a = bus.get_latest_frame()
+            if pkt_a is not None:
+                cv2.imwrite(str(agent_log_dir / "after.jpg"), pkt_a.bgr)
+        log_line = f"\nlogs={agent_log_dir}" if agent_log_dir is not None else ""
         console.print(
             Panel(
                 f"backend={backend_cfg.name}:{backend_cfg.model} | reason={summary.stop_reason}\n"
                 f"elapsed={summary.elapsed_sec:.2f}s | epoch={summary.final_epoch} | "
                 f"dropped_stale={summary.dropped_stale_count} | preempts={summary.preempt_count}\n"
                 f"pickups={summary.pickup_count} | flywheel_clips={summary.flywheel_clips_saved} | "
-                f"cost=¥{s2.cost_tracker.total_cost_cny:.4f}",
+                f"s1_fps={bus.s1_fps:.1f} | cost=¥{s2.cost_tracker.total_cost_cny:.4f}{log_line}",
                 title="v3.0 Agent 运行摘要",
             )
         )

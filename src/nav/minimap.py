@@ -81,6 +81,51 @@ def detect_player_heading(minimap_bgr: np.ndarray) -> float | None:
     return vector_to_bearing_deg(tip_dx, tip_dy)
 
 
+def estimate_camera_cone_angles(minimaps_bgr: list[np.ndarray]) -> list[float | None]:
+    """Estimate each frame's minimap camera FOV cone bearing [0, 360) via minimum-background subtraction.
+
+    Cancels static terrain and bright overlapping icons (e.g., Statue of The Seven) completely
+    whenever the camera sweeps across at least two distinct headings.
+    """
+    if not minimaps_bgr:
+        return []
+    if len(minimaps_bgr) < 2:
+        return [None for _ in minimaps_bgr]
+
+    vs = [cv2.cvtColor(mm, cv2.COLOR_BGR2HSV)[:, :, 2].astype(np.float32) for mm in minimaps_bgr]
+    h, w = vs[0].shape[:2]
+    if h == 0 or w == 0 or any(v.shape[:2] != (h, w) for v in vs):
+        return [None for _ in minimaps_bgr]
+
+    bg = np.minimum.reduce(vs)
+    cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
+    r_half = 0.5 * min(h, w)
+    yy, xx = np.mgrid[:h, :w]
+    dx = xx - cx
+    dy = yy - cy
+    r = np.hypot(dx, dy)
+    ring = (r >= 0.24 * r_half) & (r <= 0.78 * r_half)
+    if not np.any(ring):
+        return [None for _ in minimaps_bgr]
+
+    ang = ((np.degrees(np.arctan2(dx, -dy)) + 360.0) % 360.0)[ring].astype(np.int32) % 360
+    kernel = np.ones(90, dtype=np.float64)
+
+    out: list[float | None] = []
+    for v in vs:
+        diff = np.maximum(0.0, v - bg)[ring]
+        bins = np.zeros(360, dtype=np.float64)
+        np.add.at(bins, ang, diff)
+        ext = np.concatenate([bins, bins, bins])
+        conv = np.convolve(ext, kernel, mode="same")[360:720]
+        peak_val = float(conv.max())
+        if peak_val < 1e-3 or (peak_val / 90.0) < 2.0:
+            out.append(None)
+        else:
+            out.append(float(np.argmax(conv)))
+    return out
+
+
 def detect_monster_badge_marker(minimap_bgr: np.ndarray) -> MarkerDetection | None:
     """Detect Genshin's white-rimmed, dark-navy circular monster tracking badge on the minimap.
 

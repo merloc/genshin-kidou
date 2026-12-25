@@ -128,7 +128,7 @@ class QuasiStreamBrain:
             {"role": "system", "content": STREAM_S2_DSL_PROMPT},
             {"role": "user", "content": content},
         ]
-        max_tok = 256 if self.is_local_ollama else 64
+        max_tok = 1536 if self.is_local_ollama else 64
         kwargs: dict[str, Any] = {
             "model": self.brain_client.model,
             "messages": messages,

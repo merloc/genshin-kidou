@@ -231,6 +231,38 @@ def test_mouse_calibrator_and_local_config_save(tmp_path: Path) -> None:
     assert "yaw_gain_px_per_deg" in text
 
 
+def test_mouse_calibrator_fov_cone_handles_statue_overlap() -> None:
+    """Synthetic minimap with bright cyan Statue blob at center + rotating 90-degree FOV cone."""
+    state = {"deg": 120.0}
+    true_gain = 8.0
+
+    def _render() -> np.ndarray:
+        h, w = 166, 166
+        mm = np.full((h, w, 3), (70, 120, 95), dtype=np.uint8)
+        cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
+        yy, xx = np.mgrid[:h, :w]
+        r = np.hypot(xx - cx, yy - cy)
+        ang = (np.degrees(np.arctan2(xx - cx, -(yy - cy))) + 360.0) % 360.0
+        diff = ((ang - state["deg"] + 180.0) % 360.0) - 180.0
+        cone = (np.abs(diff) <= 45.0) & (r <= 72.0)
+        mm[cone] = np.clip(mm[cone].astype(np.int32) + 55, 0, 255).astype(np.uint8)
+        # Bright static cyan Statue icon at center (would break cyan arrow detector!)
+        cv2.circle(mm, (int(cx), int(cy)), 18, (255, 220, 20), -1)
+        return mm
+
+    def _move(dx: int, _dy: int) -> None:
+        state["deg"] = (state["deg"] + dx / true_gain) % 360.0
+
+    cal = MouseCalibrator(
+        capture_minimap=_render,
+        move_mouse_rel=_move,
+        sleep_fn=lambda _s: None,
+    )
+    res = cal.run(test_deltas=(700, 700, 700, 700), settle_sec=0.0)
+    assert abs(res.yaw_gain_px_per_deg - true_gain) < 0.5
+    assert res.median_abs_err_deg < 2.0
+
+
 def test_revive_modal_and_alive_party_slots() -> None:
     # Synthetic dimmed revive modal
     modal = np.full((720, 1280, 3), 25, dtype=np.uint8)
