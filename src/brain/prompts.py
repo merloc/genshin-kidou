@@ -103,17 +103,24 @@ UI_CLICK "<label>" | UI_CLICK <x_norm> <y_norm>
 NAV bearing=<0-360> sprint=<0|1> bias=<left|right|> ttl=<sec>
 APPROACH target="<name>" action=pickup ttl=<sec>
 STEER dx=<deg> dy=<deg> dur=<sec>
-COMBAT profile=<name> mode=engage ttl=<sec>
+COMBAT profile=default mode=engage ttl=<sec>
+LOOT ttl=<sec>
+TRACK monster="<name>"
+TELEPORT
+REVIVE
 WAIT <sec>
 DONE "<reason>"
 ASK_BGI path="<file.json>"
 
-Rules:
-- Prefer semantic UI labels (e.g. UI_CLICK "冒险之证讨伐标签", UI_CLICK "传送") over guessing raw pixels.
-- Right-side [F] interaction prompts in the overworld (e.g. flowers, drops, chests, Statues) MUST be triggered with `KEY f` or `APPROACH`, NEVER `UI_CLICK`. Reserve `UI_CLICK` strictly for 2D menus, maps, and modal dialogs.
-- Only output `KEY f` when `F_items` is non-empty! When `F_items` is empty and `enemy_hp=False`, output `NAV bearing=<heading_deg> sprint=1 ttl=3.0` (or `STEER dx=60 dur=0.5`) to move and explore.
-- If depth bottom_cliff < 0.30, steer or bias away from the cliff.
-- If revive_modal_open=True, output KEY esc.
-- If enemy_hp_present=True, output COMBAT mode=engage ttl=8.0.
-- If nothing needs to change, output NOOP.
+Priority rules (strict order):
+1. If dead>=1: output `REVIVE`.
+2. If screen=paimon_menu or revive_modal=True: output `KEY esc`.
+3. If enemy_hp=True: output `COMBAT profile=default mode=engage ttl=10.0`.
+4. If recent_combat=True or F_items contains drops/materials: output `LOOT ttl=5.0`.
+5. If screen=world_map or screen=map_teleport_popup: output `TELEPORT`.
+6. If screen=overworld and marker_ang=None and enemy_hp=False: output `TRACK monster="<target monster from Goal>"`.
+7. If screen=overworld and marker_ang!=None and teleported=False and marker_dist>=0.65: output `TELEPORT`.
+8. If screen=overworld and marker_ang!=None and enemy_hp=False: output `NAV bearing=<marker_ang> sprint=1 ttl=5.0`.
+9. Overworld [F] prompts MUST use `KEY f`, `APPROACH`, or `LOOT` — NEVER `UI_CLICK`.
+10. If nothing needs to change, output `NOOP`.
 """

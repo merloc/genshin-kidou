@@ -60,6 +60,8 @@ class WorldState:
     marker_angle_deg: float | None = None
     marker_norm_dist: float | None = None
     oculus_detected: bool = False
+    screen_state: str = "overworld"
+    enemy_hp_x_norm: int | None = None
 
 
 @dataclass(frozen=True)

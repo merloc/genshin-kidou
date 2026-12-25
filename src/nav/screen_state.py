@@ -43,8 +43,23 @@ def find_world_map_waypoints(frame_bgr: np.ndarray) -> list[tuple[int, int]]:
         if patch_hsv.size == 0:
             continue
         white_ratio = float(np.mean((patch_hsv[:, :, 1] < 55) & (patch_hsv[:, :, 2] > 200)))
-        if white_ratio >= 0.18:
-            waypoints.append((int(round((mx / w) * 1000.0)), int(round((my / h) * 1000.0))))
+        if white_ratio < 0.18:
+            continue
+        # Exclude dark-bordered Domain doors (e.g., 山脊守望 / 无妄引密宫: ring_dark ~0.28..0.35).
+        r_out = int(round(12 * scale_lin))
+        r_in = 7.0 * scale_lin
+        rx1, ry1 = max(0, int(round(mx)) - r_out), max(0, int(round(my)) - r_out)
+        rx2, ry2 = min(w, int(round(mx)) + r_out), min(h, int(round(my)) + r_out)
+        if rx2 > rx1 + 4 and ry2 > ry1 + 4:
+            sub_v = hsv[ry1:ry2, rx1:rx2, 2]
+            yy, xx = np.ogrid[ry1:ry2, rx1:rx2]
+            dist_sq = (xx - mx) ** 2 + (yy - my) ** 2
+            ring = (dist_sq >= r_in * r_in) & (dist_sq <= (r_out * r_out))
+            if np.any(ring):
+                ring_dark = float(np.mean(sub_v[ring] < 80))
+                if ring_dark >= 0.22:
+                    continue
+        waypoints.append((int(round((mx / w) * 1000.0)), int(round((my / h) * 1000.0))))
 
     return waypoints
 
@@ -629,8 +644,8 @@ def classify_hunt_screen(frame_bgr: np.ndarray) -> str:
         if warm_ratio > 0.25:
             return "paimon_menu"
 
-    # 5. World Map (multiple blue teleport waypoints visible)
-    if len(find_world_map_waypoints(frame_bgr)) >= 3:
+    # 5. World Map (multiple regular blue teleport waypoints OR Statues of The Seven when zoomed out)
+    if len(find_world_map_waypoints(frame_bgr)) >= 3 or len(find_world_map_statues(frame_bgr)) >= 2:
         return "world_map"
 
     return "unknown"

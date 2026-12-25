@@ -17,19 +17,20 @@ from src.nav.minimap import (
     minimap_displacement_score,
 )
 from src.nav.screen_state import (
+    classify_hunt_screen,
     count_dead_party_members,
     detect_revive_modal,
     get_alive_party_slots,
     is_gliding_or_climbing,
 )
 from src.runtime.bus import RuntimeBus
-from src.runtime.types import ExecutionFeedback, WorldState
+from src.runtime.types import ExecutionFeedback, FramePacket, WorldState
 from src.s1.depth import DepthObstacleEstimator
 from src.s1.detector import TargetDetector
-from src.s1.ocr import PickupOCR
+from src.s1.ocr import DEFAULT_GENSHIN_LEXICON, PickupOCR
 from src.s1.visual_servo import VisualServo
 from src.s1.vram_guard import VramWatchdog
-from src.tasks.domain_detectors import has_enemy_hp_hint, is_loading_screen
+from src.tasks.domain_detectors import find_enemy_hp_center_x_norm, is_loading_screen
 
 
 class S1PerceptionThread:
@@ -59,6 +60,10 @@ class S1PerceptionThread:
 
         self._prev_mm: np.ndarray | None = None
         self._last_toasts: tuple[str, ...] = ()
+        self._prev_screen_state: str = ""
+        self._prev_enemy_hp: bool = False
+        self._prev_dead_count: int = 0
+        self._dead_streak: int = 0
         self._tick_idx = 0
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -75,9 +80,20 @@ class S1PerceptionThread:
         vram = self.vram_guard.check(now)
 
         in_loading = is_loading_screen(bgr)
-        revive_open = False if in_loading else detect_revive_modal(bgr)
-        enemy_hp = False if (in_loading or revive_open) else has_enemy_hp_hint(bgr)
-        dead_cnt = 0 if (in_loading or revive_open) else count_dead_party_members(bgr)
+        screen_state = "loading" if in_loading else classify_hunt_screen(bgr)
+        revive_open = (
+            False
+            if screen_state in ("loading", "overworld", "paimon_menu")
+            else detect_revive_modal(bgr)
+        )
+        enemy_x = None if (in_loading or revive_open) else find_enemy_hp_center_x_norm(bgr)
+        enemy_hp = enemy_x is not None
+        raw_dead_cnt = 0 if (in_loading or revive_open) else count_dead_party_members(bgr)
+        if raw_dead_cnt >= 1:
+            self._dead_streak += 1
+        else:
+            self._dead_streak = 0
+        dead_cnt = raw_dead_cnt if self._dead_streak >= 2 else 0
         alive_slots = (1, 2, 3, 4) if (in_loading or revive_open) else tuple(get_alive_party_slots(bgr))
         gliding = False if (in_loading or revive_open) else is_gliding_or_climbing(bgr)
 
@@ -101,13 +117,20 @@ class S1PerceptionThread:
         if not in_loading and not revive_open:
             dets, low_dets = self.detector.detect(bgr, disabled_by_vram=vram.disable_detector)
 
-        # CPU OCR runs at reduced cadence (every 2 ticks) to keep S1 fast
+        # Throttle synchronous CPU OCR so S1 keeps high servo rate (~8-12 Hz).
+        subgoal = self.bus.get_subgoal(now)
+        ocr_period = 3 if (subgoal is not None and subgoal.op in ("LOOT", "APPROACH")) else 10
         interact_items: tuple[str, ...] = ()
         pickup_toasts: tuple[str, ...] = ()
-        if not in_loading and not revive_open and (self._tick_idx % 2 == 1):
+        if not in_loading and not revive_open and (self._tick_idx % ocr_period == 1):
             interact_items = self.ocr.read_interact_items(bgr)
             pickup_toasts = self.ocr.read_pickup_toasts(bgr)
-            new_toasts = [t for t in pickup_toasts if t not in self._last_toasts]
+            new_toasts = [
+                t
+                for t in pickup_toasts
+                if t not in self._last_toasts
+                and any(term in t for term in DEFAULT_GENSHIN_LEXICON if len(term) >= 2)
+            ]
             if new_toasts:
                 self.bus.push_feedback(
                     ExecutionFeedback(
@@ -139,13 +162,25 @@ class S1PerceptionThread:
             marker_angle_deg=marker.angle_deg if marker is not None else None,
             marker_norm_dist=marker.norm_dist if marker is not None else None,
             oculus_detected=oculus,
+            screen_state=screen_state,
+            enemy_hp_x_norm=enemy_x,
         )
         self.bus.set_world_state(ws)
+
+        # Immediately wake S2 on sharp state transitions (combat start/end, death, screen change).
+        if (
+            (screen_state != self._prev_screen_state)
+            or (enemy_hp != self._prev_enemy_hp)
+            or (dead_cnt > self._prev_dead_count)
+        ):
+            self.bus.wakeup_event.set()
+        self._prev_screen_state = screen_state
+        self._prev_enemy_hp = enemy_hp
+        self._prev_dead_count = dead_cnt
 
         if self.flywheel_recorder is not None:
             self.flywheel_recorder.record_state(ws)
 
-        subgoal = self.bus.get_subgoal(now)
         intent, triggers = self.servo_logic.compute_intent(
             subgoal=subgoal,
             state=ws,

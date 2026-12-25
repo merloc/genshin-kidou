@@ -894,9 +894,15 @@ class WorldHuntTask:
                                     last_nav_unclear = True
                             elif nav_res.status in ("stuck", "timeout", "marker_lost"):
                                 last_nav_unclear = True
-                                no_progress = nav_res.last_marker_dist is None or (
-                                    start_dist - nav_res.last_marker_dist
-                                ) < 0.08
+                                mean_disp = float(getattr(nav_res, "mean_displacement", 0.0) or 0.0)
+                                # Distant targets stay pinned to the minimap rim (dist >= 0.62);
+                                # rely on terrain displacement so long-range runs aren't aborted early.
+                                if start_dist >= 0.62 and mean_disp >= 3.5:
+                                    no_progress = False
+                                else:
+                                    no_progress = nav_res.last_marker_dist is None or (
+                                        start_dist - nav_res.last_marker_dist
+                                    ) < 0.08
                                 if no_progress:
                                     consecutive_stucks += 1
                                     if nav_res.status == "marker_lost" or consecutive_stucks >= 2:

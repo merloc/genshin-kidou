@@ -28,6 +28,7 @@ class TrackingResult:
     oculus_detected: bool
     enemy_detected: bool
     note: str = ""
+    mean_displacement: float = 0.0
 
 
 class TrackingNavigator:
@@ -71,6 +72,8 @@ class TrackingNavigator:
         oculus_seen = False
         steps_taken = 0
         last_dist: float | None = None
+        disp_sum = 0.0
+        disp_count = 0
 
         while time.perf_counter() < deadline:
             safety.check_or_raise()
@@ -96,6 +99,7 @@ class TrackingNavigator:
                         oculus_detected=oculus_seen,
                         enemy_detected=False,
                         note=note,
+                        mean_displacement=(disp_sum / disp_count) if disp_count else 0.0,
                     )
                 safety.sleep(0.25)
                 continue
@@ -115,6 +119,7 @@ class TrackingNavigator:
                     oculus_detected=oculus_seen,
                     enemy_detected=True,
                     note=note,
+                    mean_displacement=(disp_sum / disp_count) if disp_count else 0.0,
                 )
 
             mm = crop_minimap(img, self.game_config.minimap_roi)
@@ -141,6 +146,7 @@ class TrackingNavigator:
                         oculus_detected=oculus_seen,
                         enemy_detected=False,
                         note=note,
+                        mean_displacement=(disp_sum / disp_count) if disp_count else 0.0,
                     )
                 safety.sleep(0.15)
                 continue
@@ -159,6 +165,7 @@ class TrackingNavigator:
                     oculus_detected=oculus_seen,
                     enemy_detected=False,
                     note=note,
+                    mean_displacement=(disp_sum / disp_count) if disp_count else 0.0,
                 )
 
             heading = detect_player_heading(mm)
@@ -173,6 +180,8 @@ class TrackingNavigator:
 
             if prev_mm is not None:
                 disp = minimap_displacement_score(prev_mm, mm)
+                disp_sum += disp
+                disp_count += 1
                 if disp < self.nav_config.stuck_threshold:
                     stuck_strikes += 1
                     if stuck_strikes == 1 and not gliding:
@@ -190,6 +199,7 @@ class TrackingNavigator:
                             oculus_detected=oculus_seen,
                             enemy_detected=False,
                             note=note,
+                            mean_displacement=(disp_sum / disp_count) if disp_count else 0.0,
                         )
                 else:
                     stuck_strikes = 0
@@ -211,4 +221,5 @@ class TrackingNavigator:
             oculus_detected=oculus_seen,
             enemy_detected=False,
             note=f"追踪导航达到最大时长 {max_seconds:.1f}s",
+            mean_displacement=(disp_sum / disp_count) if disp_count else 0.0,
         )

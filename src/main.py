@@ -24,8 +24,10 @@ from src.brain import (
 from src.brain.prompts import MILESTONE1_DIAGNOSTIC_PROMPT
 from src.capture.screen import (
     ScreenCapturer,
+    WindowRect,
     crop_minimap,
     draw_coord_grid,
+    find_game_window,
     focus_game_window,
     get_primary_monitor_rect,
 )
@@ -976,6 +978,7 @@ def cmd_agent(
     from src.s1.vram_guard import VramWatchdog
     from src.s2.knowledge import MaterialKnowledgeBase
     from src.s2.quasi_stream import QuasiStreamBrain
+    from src.s2.skills import V3SkillExecutor
 
     if not dry_run and not skip_admin_check and not is_admin():
         console.print("[bold red]错误：v3.0 agent 实机运行需要管理员权限，或使用 --dry-run。[/bold red]")
@@ -1069,14 +1072,44 @@ def cmd_agent(
         hz=cfg.runtime.s1_hz,
     )
 
+    primitives = ActionPrimitives(
+        driver=driver,
+        control_config=cfg.control,
+        window_rect_provider=(
+            (lambda: WindowRect(hwnd=0, title="DryRun", left=0, top=0, width=cfg.game.target_width, height=cfg.game.target_height))
+            if dry_run
+            else (lambda: find_game_window(cfg.game.window_titles))
+        ),
+    )
+    skills = V3SkillExecutor(
+        bus=bus,
+        driver=driver,
+        primitives=primitives,
+        app_config=cfg,
+        ocr=ocr,
+        log_dir=agent_log_dir,
+        on_event=lambda m: console.print(f"[magenta]{m}[/magenta]"),
+    )
+    milestone_snaps = {"combat": False, "pickup": 0}
+
     def _on_s2_cmd(cmd: Any) -> None:
         ws_now = bus.get_world_state()
         heading_s = f"{ws_now.heading_deg:.0f}°" if ws_now and ws_now.heading_deg is not None else "-"
         items_s = list(ws_now.interact_items) if ws_now else []
+        scr_s = ws_now.screen_state if ws_now else "-"
         console.print(
             f"[cyan][S2 E{cmd.epoch_id}][/cyan] op=[bold]{cmd.op}[/bold] raw={cmd.raw!r} "
-            f"| heading={heading_s} F={items_s} | cost=¥{s2.cost_tracker.total_cost_cny:.4f}"
+            f"| lat={s2.last_latency_sec:.2f}s | scr={scr_s} heading={heading_s} F={items_s} | cost=¥{s2.cost_tracker.total_cost_cny:.4f}"
         )
+        if cmd.op == "COMBAT":
+            skills.last_combat_ts = time.monotonic()
+            if agent_log_dir is not None and not milestone_snaps["combat"]:
+                pkt_c = bus.get_latest_frame()
+                if pkt_c is not None:
+                    cv2.imwrite(str(agent_log_dir / "combat_start.jpg"), pkt_c.bgr)
+                    milestone_snaps["combat"] = True
+        elif cmd.op == "LOOT":
+            skills.loot_started_ts = time.monotonic()
         if hud is not None:
             hud.update(mode_badge="VLM", last_action=f"{cmd.op}: {cmd.raw[:60]}")
 
@@ -1094,6 +1127,9 @@ def cmd_agent(
         infer_fn=infer_fn,
         on_command=_on_s2_cmd,
         on_bgi_request=(lambda path: bool(bridge.enqueue(path))) if bridge is not None else None,
+        on_skill=(None if dry_run else (lambda cmd: skills.execute(cmd.op, cmd.args))),
+        extra_state_provider=skills.format_extra_state,
+        fast_policy=(None if dry_run else (lambda st: skills.suggest_command(st, goal))),
     )
 
     runtime = AgentRuntime(
@@ -1125,6 +1161,11 @@ def cmd_agent(
                 if pkt_m is not None:
                     cv2.imwrite(str(agent_log_dir / "mid.jpg"), pkt_m.bgr)
                     mid_saved["done"] = True
+            if agent_log_dir is not None and bus.pickup_count > milestone_snaps["pickup"]:
+                milestone_snaps["pickup"] = bus.pickup_count
+                pkt_p = bus.get_latest_frame()
+                if pkt_p is not None:
+                    cv2.imwrite(str(agent_log_dir / f"pickup_{bus.pickup_count:02d}.jpg"), pkt_p.bgr)
             return safety.stop_event.is_set()
 
         summary = runtime.run_until_done(

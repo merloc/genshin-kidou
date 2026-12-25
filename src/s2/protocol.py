@@ -10,7 +10,22 @@ from typing import Any
 from src.s2.base import CompactCommand
 
 VALID_OPS: frozenset[str] = frozenset(
-    {"NOOP", "UI_CLICK", "KEY", "NAV", "APPROACH", "STEER", "COMBAT", "WAIT", "DONE", "ASK_BGI"}
+    {
+        "NOOP",
+        "UI_CLICK",
+        "KEY",
+        "NAV",
+        "APPROACH",
+        "STEER",
+        "COMBAT",
+        "LOOT",
+        "TRACK",
+        "TELEPORT",
+        "REVIVE",
+        "WAIT",
+        "DONE",
+        "ASK_BGI",
+    }
 )
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
@@ -130,6 +145,8 @@ def parse_compact_dsl(
         args["reason"] = " ".join(pos)
     elif op == "APPROACH" and pos and "target" not in args:
         args["target"] = " ".join(pos)
+    elif op == "TRACK" and pos and "monster" not in args:
+        args["monster"] = " ".join(pos)
     elif op == "ASK_BGI" and pos and "path" not in args:
         args["path"] = pos[0]
 

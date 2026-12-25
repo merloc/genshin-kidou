@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import time
 from typing import Any
 
@@ -9,7 +10,20 @@ from src.nav.minimap import shortest_angle_diff
 from src.runtime.types import DetectionBox, MotionIntent, Subgoal, WorldState
 from src.s0.combat_stepper import CombatStepper
 from src.s1.depth import choose_avoidance_side, is_cliff_ahead
-from src.s1.ocr import PickupOCR
+from src.s1.ocr import DEFAULT_GENSHIN_LEXICON, PickupOCR
+
+_IGNORED_INTERACT_ITEMS: frozenset[str] = frozenset({"F", "调查", "七天神像", "山脊守望", "冒险之证"})
+
+
+def _has_valid_loot_item(items: tuple[str, ...]) -> bool:
+    for it in items:
+        s = it.strip()
+        if not s or s in _IGNORED_INTERACT_ITEMS:
+            continue
+        if len(s) < 2 and s not in DEFAULT_GENSHIN_LEXICON:
+            continue
+        return True
+    return False
 
 
 class VisualServo:
@@ -30,6 +44,8 @@ class VisualServo:
         self.obstacle_threshold = float(obstacle_threshold)
         self._last_approach_ts: float = -1e9
         self._close_without_prompt_count: int = 0
+        self._nav_stuck_ticks: int = 0
+        self._loot_tick: int = 0
 
     def _find_target_box(self, state: WorldState, target: str) -> DetectionBox | None:
         if not state.detections:
@@ -85,7 +101,67 @@ class VisualServo:
             intent = self.combat_stepper.step(
                 dt_sec=dt_sec, world_state=state, epoch_id=state.epoch_id, now_mono=now
             )
-            return intent, triggers
+            lock_yaw = 0.0
+            lock_move_y = 0.0
+            if state.enemy_hp_x_norm is not None:
+                dx_norm = state.enemy_hp_x_norm - 500
+                if abs(dx_norm) > 65:
+                    lock_yaw = max(-135.0, min(135.0, dx_norm * 0.35))
+                lock_move_y = 0.35
+            elif state.marker_angle_deg is not None and state.heading_deg is not None:
+                err = shortest_angle_diff(state.heading_deg, float(state.marker_angle_deg))
+                if abs(err) > 15.0:
+                    lock_yaw = max(-120.0, min(120.0, err * 1.8))
+                    lock_move_y = 0.6
+
+            if intent is not None:
+                if abs(lock_yaw) > 1e-3 or (lock_move_y > 0.0 and intent.move_y < lock_move_y):
+                    yaw_final = lock_yaw if abs(lock_yaw) > abs(intent.yaw_rate_dps) else intent.yaw_rate_dps
+                    mv_final = max(intent.move_y, lock_move_y) if intent.click_norm_xy is not None or intent.tap_keys == ("e",) else intent.move_y
+                    intent = replace(intent, yaw_rate_dps=yaw_final, move_y=mv_final)
+                return intent, triggers
+            if abs(lock_yaw) > 1e-3 or lock_move_y > 0.0:
+                return (
+                    MotionIntent(
+                        epoch_id=state.epoch_id,
+                        base_frame_ts=now,
+                        source="combat",
+                        ttl_sec=0.35,
+                        move_y=lock_move_y,
+                        yaw_rate_dps=lock_yaw,
+                    ),
+                    triggers,
+                )
+            return None, triggers
+
+        if op == "LOOT":
+            self._loot_tick += 1
+            if _has_valid_loot_item(state.interact_items):
+                return (
+                    MotionIntent(
+                        epoch_id=state.epoch_id,
+                        base_frame_ts=now,
+                        source="s1",
+                        ttl_sec=0.35,
+                        move_y=0.0,
+                        tap_keys=("f",),
+                    ),
+                    triggers,
+                )
+            taps = ("f",) if (self._loot_tick % 2 == 1) else ()
+            return (
+                MotionIntent(
+                    epoch_id=state.epoch_id,
+                    base_frame_ts=now,
+                    source="s1",
+                    ttl_sec=0.4,
+                    move_y=0.45,
+                    sprint=False,
+                    yaw_rate_dps=65.0,
+                    tap_keys=taps,
+                ),
+                triggers,
+            )
 
         if op == "KEY":
             key = str(subgoal.args.get("key", "")).strip().lower()
@@ -182,7 +258,34 @@ class VisualServo:
             elif bias == "right":
                 move_x = 0.35
 
+            # Escape prolonged stall or accidental wall climb while navigating.
+            if state.stuck_score >= 0.80 or state.gliding:
+                self._nav_stuck_ticks += 1
+                if self._nav_stuck_ticks >= 4:
+                    self._nav_stuck_ticks = 0
+                    side = choose_avoidance_side(
+                        state.depth_sectors, str(subgoal.args.get("bias", ""))
+                    )
+                    taps = ("x",) if state.gliding else ()
+                    return (
+                        MotionIntent(
+                            epoch_id=state.epoch_id,
+                            base_frame_ts=now,
+                            source="s1",
+                            ttl_sec=0.5,
+                            move_x=side * 0.7,
+                            move_y=0.6 if not state.gliding else -0.4,
+                            jump=not state.gliding,
+                            yaw_rate_dps=side * 95.0,
+                            tap_keys=taps,
+                        ),
+                        triggers,
+                    )
+            else:
+                self._nav_stuck_ticks = 0
+
             sprint = bool(subgoal.args.get("sprint", True))
+            nav_taps = ("f",) if _has_valid_loot_item(state.interact_items) else ()
             return (
                 MotionIntent(
                     epoch_id=state.epoch_id,
@@ -194,6 +297,7 @@ class VisualServo:
                     sprint=sprint,
                     jump=jump,
                     yaw_rate_dps=yaw_rate,
+                    tap_keys=nav_taps,
                 ),
                 triggers,
             )
