@@ -1,0 +1,206 @@
+# Genshin Kidou v3.0 架构与数据流方案文档
+
+> **文档定位**：面向 **Skydive / MiniSkydive / StreamRUA（全双工实时多模态 Agent）+ SuperServo（精密高频 System 0）** 范式的下一代架构蓝图。  
+> **适用仓库**：`genshin-kidou`（基线版本 `1560315` / v2.0）  
+> **目标硬件**：单卡 `RTX 4070 Ti (12GB)` + Windows `1280×720` 16:9 窗口化《原神》 + 云端/本地双模 VLM  
+> **安全红线**：严格坚持纯视觉截屏 + Win32 标准硬件扫描码键鼠模拟（非侵入式），绝不读内存、绝不注入 DLL；保留全局 `F12` 急停与人类物理抢占最高优先级。
+
+---
+
+## 1. 演进背景与核心设计原则（v2.0 → v3.0）
+
+### 1.1 v2.0 的结构性瓶颈
+v2.0（`DESIGN_PLAN.md`）建立了“大脑 + 中脑 + 小脑”的雏形，但在大世界材料收集与动态交互场景暴露出 5 个根本瓶颈：
+1. **半双工同步回合制**：`VLMBrainClient.decide_from_frame` 每次拍单张静态截图、同步等待 1~3s，再阻塞执行 `move_forward(3.5)` 等开环动作；动作执行期间系统“睁眼瞎”，无法边走边改。
+2. **业务规则型“中脑”不可泛化**：`src/nav/screen_state.py` 依赖大量硬编码 HSV 阈值、固定 `1280×720` ROI 和面积启发式判断（`classify_hunt_screen`、`is_handbook_stop_tracking_button`、`find_world_map_waypoints` 等），遇到光照变化、地形遮挡或新界面立即失灵。
+3. **无闭环拾取与验收**：`ActionPrimitives.scan_and_collect_nearby` 仅盲转 35° 并连按 `F`，不识别地面掉落物/特产，也不校验右侧 `F` 交互列表或背包数量。
+4. **开环 S0 执行器**：`mouse_sensitivity_scale: 8.5` 写死、`CombatRunner.run_loop` 固定盲打 12~14s、`move_forward` 内部 `sleep` 不可中途变向。
+5. **缺乏人类抢占与过期指令作废机制**：用户手动挪鼠标或插话无法毫秒级打断在途动作，也无法丢弃网络返回前的过期 VLM 指令。
+
+### 1.2 v3.0 五大核心设计原则
+1. **全异步并发解耦**：将抓帧、神经感知/伺服、语义规划、底层执行拆成 4 条独立线程/协程，各自以最优频率运行，通过共享有界缓冲与单调递增 `epoch_id` 通信，**彻底消灭跨层阻塞等待**。
+2. **废除脆弱业务规则中脑**：把 `if/elif + HSV` 规则中枢替换为 **“流式 S2（语义与规划）+ 轻量神经 S1（感知/定位/视觉伺服）+ 精密确定性 S0（60Hz 连续执行）”**。
+3. **SuperServo 式 S0 契约**：S0 只做好“纯物理/控制层”——低维语义化接口、鼠标灵敏度自标定、在线动作平滑覆盖（可随时变道）、毫秒级安全护栏与 `dwExtraInfo` 人类物理抢占。
+4. **Skydive 式 S2 契约**：
+   - 支持**双轨流式输入**（立即可用的 OpenAI 兼容 REST 准流式 + 后续无缝接入的 WebSocket/WebRTC 原生全双工真流式）；
+   - 使用 **3~15 Tokens 的极简单行 DSL** 替代冗长 JSON Tool Calling；
+   - 强制校验 `epoch_id` + `base_frame_ts`，丢弃一切过期指令；
+   - 支持运行中随时文字/语音插话（**Barge-in**）。
+5. **开放先验与工具解耦**：智能内核不绑死外挂路线；将社区材料点位坐标库（如 `bettergi-scripts-list` 导出的 JSON 点位）作为 S2 只读查询工具，可选通过外部 **BetterGI JS Bridge** 执行批量长程搬砖任务，两者通过 `HumanOverride / Mutex` 互斥。
+
+---
+
+## 2. 最终三层架构全景
+
+```mermaid
+flowchart LR
+    User["用户语音或文字指令 (随时插话 Barge-in)"] --> S2
+
+    subgraph S2["S2 大脑 0.5-2Hz (云端为主)"]
+        Mem["工作记忆与周期性摘要压缩"]
+        Know["只读先验知识 (材料点位库与锚点)"]
+        OptTool["可选外部工具 (BetterGI JS Bridge)"]
+        Trans["双轨流式传输 (Track A 准流式 / Track B 真流式)"]
+        DSL["Compact DSL 极简动作解码器"]
+        Mem --> Trans
+        Know --> Trans
+        Trans --> DSL
+        Trans --> OptTool
+    end
+
+    subgraph S1["S1 神经感知与视觉伺服 10-15Hz (本地 4070 Ti)"]
+        Det["目标检测 (YOLO11n / YOLO-World)"]
+        OCR["拾取与界面文字 (RapidOCR CPU)"]
+        Depth["单目深度避障 (Depth Anything V2 Small)"]
+        Ground["UI 语义定位 (UI-TARS 按需触发)"]
+        ACT["Phase 2 扩展: Goal-Conditioned ACT 策略"]
+        Det --> S1Out["WorldState + 局部 MotionIntent"]
+        OCR --> S1Out
+        Depth --> S1Out
+        Ground --> S1Out
+        ACT --> S1Out
+    end
+
+    subgraph S0["S0 精密执行器 60Hz (纯 CPU 确定性底座)"]
+        Cap["CaptureThread 30-60Hz (dxcam + RingBuffer)"]
+        Servo["ServoController 60Hz (在线平滑覆盖与自标定)"]
+        Hook["HumanOverrideHook (dwExtraInfo 注入过滤)"]
+        Shield["SafetyShield (F12 急停 / 失焦 / 阵亡保护)"]
+        Win["WinInputDriver (SendInput 硬件扫描码)"]
+        Servo --> Shield --> Win
+        Hook -->|"epoch_id++ 并清空在途指令"| Servo
+    end
+
+    Cap -->|"FramePacket"| S1
+    Cap -->|"按帧差与预算抽帧"| Trans
+    DSL -->|"Subgoal / 高层 DSL (带 epoch_id)"| S1
+    DSL -->|"UI 点击 / 瞬时按键 / 紧急停止"| Servo
+    S1Out -->|"MotionIntent (可随时覆写)"| Servo
+    Servo -->|"ExecutionFeedback"| Mem
+    Win -.->|"游戏画面变化闭环"| Cap
+```
+
+### 各层职责与边界
+
+| 层级 | 运行位置 | 频率 | 核心输入 | 核心输出 | 严格边界（禁止做什么） |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **S2 大脑** | 云端（默认火山方舟 / 可切 Gemini Live / OpenCode / 本地 Qwen3-VL） | `0.5~2 Hz`（事件驱动+变化门控） | 滚动历史低清帧 + 当前高清帧、`WorldState` 摘要、`ExecutionFeedback`、用户插话、知识库查询结果 | 极简单行 `CompactDSL` 子目标（`approach`、`nav`、`ui`、`combat`、`pickup`、`stop`、`noop`） | **禁止**直接 `sleep` 等待、**禁止**逐帧微操键盘 `W` 时长、**禁止**吐长篇解释和冗长 JSON |
+| **S1 感知与伺服** | 本地 RTX 4070 Ti（FP16）+ CPU（ONNX RapidOCR） | `10~15 Hz`（按需模块异步降频） | 最新 `FramePacket` + S2 下发的当前 `Subgoal`（如“接近清心”“绕左避障”“锁定深渊法师”） | 结构化 `WorldState`（目标框、F 列表文本、左/中/右通行深度、小地图朝向、敌我血量趋势）+ 连续 `MotionIntent` | **禁止**做长程任务规划、**禁止**依赖硬编码 HSV 面板猜 UI 业务含义 |
+| **S0 执行器** | 本地 CPU（高优先级线程） | `30~60 Hz` 抓帧，`60 Hz` 控制 Tick | `MotionIntent`（目标偏航角速度/目标像素、移动矢量、按键脉冲、连招步进）+ `HumanOverrideHook` 事件 | Win32 `SendInput` 硬件扫描码键鼠流 + `ExecutionFeedback` + `ExecutionTrace`（可选 DAgger 录制） | **禁止**调用任何网络/VLM 接口、**禁止**持有阻塞 `sleep(>20ms)`、**禁止**执行过期 `epoch_id` 指令 |
+
+> **关键设计**：v2.0 保留的 `src/nav/minimap.py` 数学/几何工具（如箭头朝向角计算 `detect_player_heading`、小地图帧差）仍可作为 **S1 的轻量几何特征分支**，但它不再拥有流程控制权。
+
+---
+
+## 3. 端到端数据流与并发时序
+
+### 3.1 核心数据结构契约
+
+| 数据对象 | 生产方 → 消费方 | 关键字段 | 作用 |
+| :--- | :--- | :--- | :--- |
+| `FramePacket` | `CaptureThread` → `S1` / `S2` / `Recorder` | `frame_id`, `ts_mono`, `bgr`, `window_rect`, `motion_score`, `capture_backend` | 统一物理时间轴与帧差评分，避免重复编码静态帧 |
+| `WorldState` | `S1` → `S2` / `HUD` / `Recorder` | `ts_mono`, `epoch_id`, `heading_deg`, `depth_sectors (L/C/R)`, `detections[]`, `interact_items[]`, `enemy_hp_ratio`, `party_alive`, `in_loading`, `gliding`, `stuck_score`, `inventory_delta` | 给大脑和策略提供结构化、高可观测性的世界状态 |
+| `MotionIntent` | `S1` / `S2` → `ServoController` | `epoch_id`, `base_frame_ts`, `source (s1/s2/combat)`, `ttl_sec`, `move_x`, `move_y`, `sprint`, `jump`, `glide`, `yaw_rate_dps`, `pitch_rate_dps`, `target_norm_xy`, `tap_keys[]`, `click_norm_xy` | **可抢占、可平滑融合、带过期 TTL** 的连续控制量 |
+| `ExecutionFeedback` | `ServoController` → `S2` / `HUD` | `epoch_id`, `last_cmd`, `effective_disp`, `heading_delta`, `preempted_by_human`, `dropped_stale_count`, `pickup_confirmed[]`, `error` | 让 S2 在线感知“指令是否真的生效”（支持类似手柄反转的在线自纠） |
+
+### 3.2 极简单行动作协议（`CompactDSL`）
+对标 Skydive 与 StreamRUA，抛弃几十个 Token 的 JSON Schema，每次 S2 只输出 **1 行（5~15 Tokens）**，同时兼容 JSON 回退：
+
+| DSL 指令 | 示例 | 执行层 | 语义 |
+| :--- | :--- | :--- | :--- |
+| `NOOP` | `NOOP` | S2 | 当前无需干预，继续让 S1/S0 执行（原生流式静默态） |
+| `UI_CLICK` | `UI_CLICK "冒险之证讨伐标签"` 或 `UI_CLICK 150 495` | S1 Grounding → S0 | 语义描述交由 `UI-TARS` 精定位后点击；直接坐标则直接点击 |
+| `KEY` | `KEY f1` / `KEY esc` / `KEY m` | S0 | 点按单键（经安全白名单校验） |
+| `NAV` | `NAV bearing=120 sprint=1 bias=left ttl=3.0` | S1 → S0 | 朝小地图方位角持续奔跑，允许 S1 根据 `DepthAnything` 动态偏左避障 |
+| `APPROACH` | `APPROACH target="清心" action=pickup ttl=5.0` | S1 → S0 | 视觉伺服锁定检测到的目标框，自动走近并在 `RapidOCR` 见目标名时触发 `F` |
+| `STEER` | `STEER dx=-25 dy=0 dur=0.6` | S0 | 相对平滑视角修正（用于脱困或试探朝向，可被新指令即时覆盖） |
+| `COMBAT` | `COMBAT profile=nahida_hyperbloom mode=engage ttl=8.0` | S0 CombatStepper | 启动非阻塞可中断配队连招步进器，期间遇怪消失/阵亡立即退出 |
+| `WAIT` | `WAIT 1.5` | S2 | 仅让 S2 延后下次唤醒（不阻塞 S0/S1） |
+| `DONE` | `DONE "已采集 10/10 朵清心"` | Runtime | 正常结束并输出账单与拾取统计 |
+| `ASK_BGI` | `ASK_BGI path="qingxin_liyue.json"` | Optional Bridge | *（可选）* 互斥交接给 BetterGI JS Bridge 执行长程路线 |
+
+### 3.3 并发闭环与人类抢占时序
+
+```mermaid
+sequenceDiagram
+    participant C as CaptureThread (30-60Hz)
+    participant S1 as S1Perception (10-15Hz)
+    participant S2 as S2StreamWorker (0.5-2Hz)
+    participant S0 as S0Servo (60Hz)
+    participant H as HumanOverrideHook
+
+    C->>S1: 推送最新 FramePacket (ts=1.00)
+    S1->>S1: YOLO + Depth + RapidOCR 更新 WorldState
+    S1->>S0: MotionIntent (epoch=7, APPROACH "清心")
+    S0->>S0: 60Hz 平滑鼠标伺服 + 移动 + 精准按 F
+
+    par 异步大脑推理（不阻塞 S0/S1）
+        C->>S2: 帧变化触发 3帧滑窗 + WorldState
+        S2-->>S0: 返回旧指令 (epoch=7, base_ts=0.40)
+    and 人类突然插话或动鼠标
+        H->>S0: 检测到物理鼠标移动 (无 dwExtraInfo 魔数)
+        H->>S0: epoch_id 递增为 8, 清空 S0 目标队列并松键
+        H->>S2: 注入人类接管事件与新语音/文字提示
+    end
+
+    Note over S0: 收到 epoch=7 的在途旧指令 -> 校验失败，100% 丢弃
+    S2->>S1: 新指令 (epoch=8, NAV bias=left)
+    S1->>S0: 刷新 MotionIntent (epoch=8)
+```
+
+### 3.4 典型场景端到端数据流（采集 10 朵清心 + 中途卡石 + 人类插话）
+1. **任务启动**：用户输入“收集 10 朵清心”。S2 调用只读材料点位库查出庆云顶/绝云间 3 个高密度锚点，输出 `KEY m` → `UI_CLICK "庆云顶锚点"` → `UI_CLICK "传送"`。
+2. **落地跑图**：`CaptureThread` 持续推送 `1280×720` 帧；S1 识别到传送加载结束，S2 下发 `NAV bearing=45 sprint=1 ttl=4.0`。S0 以 60Hz 驱动平滑视角转向（由自标定 `yaw_gain` 闭环维持）+ 持续按住 `W`。
+3. **遇到岩石与人类纠偏**：`DepthAnything V2 Small` 发现中央扇区深度骤降、左侧更开阔；同时用户在 HUD 文本框打字/语音说“往左边绕”。`HumanOverride` 或 Barge-in 将 `epoch_id` 递增、立刻写入新偏好 `bias=left`，在途旧指令作废，角色无停顿左偏绕过。
+4. **视觉锁定与拾取确认**：YOLO/开词汇检测框出白色“清心”，S2 或 S1 切换为 `APPROACH target="清心" action=pickup`；S0 将目标像素伺服到屏幕中心偏下并走近；`RapidOCR` 读到右侧 `F` 交互列表中出现“清心”才精准触发 `F`，并在拾取浮字出现后将 `collected_count` +1（**彻底替代 blind `scan_and_collect_nearby`**）。
+5. **周期性记忆压缩**：每 30 秒或完成一个点位，S2 把已访问点位、卡死坐标和当前数量压成 2~3 句摘要写入工作记忆，丢弃旧视觉帧，防止上下文膨胀。
+
+---
+
+## 4. 双轨流式输入机制设计（准流式 → 真流式）
+
+为了让项目**今天就能跑通，同时未来零重构升级真流式**，S2 通过统一抽象接口支持两条传输轨道：
+
+| 特性 | Track A：REST 准流式（v3.0 默认立即可用） | Track B：原生全双工真流式（v3.1 升级） |
+| :--- | :--- | :--- |
+| **对接接口** | 现有 OpenAI 兼容 API（火山方舟 `Doubao-Seed-Lite` 关 thinking、OpenCode、本地 Ollama） | `Gemini Multimodal Live API` / `OpenAI Realtime API` / `火山引擎 veRTC 实时多模态` |
+| **传输协议** | 异步 HTTP 长连接（非阻塞后台 Worker） | WebSocket / WebRTC 持久全双工通道（视频流 + Opus 音频流） |
+| **输入形态** | **变化门控 + 3 帧滚动缩略图 (`320×180`) + 1 帧当前高清图 (`960×540`) + `WorldState` 摘要** | 连续 1~5 FPS 帧增量推流，服务端维持有状态 **Paged KV-Cache** |
+| **前缀/显存优化** | 固定不变的系统提示词与 DSL 定义吃云端 Prefix Cache；静态画面直接跳过不请求 | 增量 Prefill 仅算新帧；历史帧自动降采样 / 周期性文本摘要驱逐 |
+| **过期与打断** | 本地 `epoch_id` + `base_frame_ts` 校验，丢弃已过期在途 HTTP 响应；可用 `Abort` 取消 | 原生支持 Barge-in 与 `<noop>` 主动触发，服务端毫秒级中断旧分支 |
+| **典型端到端延迟** | `0.6 ~ 1.4 s` | `0.25 ~ 0.6 s` |
+
+---
+
+## 5. RTX 4070 Ti (12GB) 资源、延迟与费用预算
+
+### 5.1 显存与算力分配表
+
+| 组件 | 运行设备 | 预计显存 | 目标频率 | 备注 |
+| :--- | :--- | :--- | :--- | :--- |
+| 《原神》`1280×720` 中低画质 30/60fps | GPU | ~2.8 ~ 3.5 GB | 30~60 Hz | 建议锁 60fps（本地纯 S1）或 30fps（开本地 VLM） |
+| Windows DWM 桌面 | GPU | ~0.8 GB | - | 系统常态 |
+| `YOLO11n` / 轻量检测（FP16） | GPU | ~0.4 ~ 0.6 GB | 15 Hz | 掉落物、特产、宝箱、怪物 |
+| `Depth Anything V2 Small`（FP16） | GPU | ~0.4 ~ 0.6 GB | 10~15 Hz | 25M 参数，左/中/右扇区通行深度 |
+| `RapidOCR`（ONNX） | CPU | 0 GB | 5 Hz 按需 | 专读右侧 `F` 交互项、拾取弹窗、背包数 |
+| *（Phase 2 可选）* `ACT Policy Head` | GPU | ~0.5 ~ 1.0 GB | 10~15 Hz | 冻结轻量骨干 + 10M~50M 策略头，推理 `<15ms` |
+| **S2 大脑（主力云端）** | **云端** | **0 GB** | **0.5~2 Hz** | 火山方舟关思考 / Gemini Live |
+| **主力方案合计** | | **~4.4 ~ 6.5 GB / 12 GB** | | **留有 >5GB 安全余量，零 OOM 风险** |
+| *备选纯本地模式（`Qwen3-VL-4B Q4`）* | GPU | +4.2 GB → **~9.0~10.7 GB** | 0.5~1 Hz | 需压低画质并禁用非必要检测并发 |
+
+### 5.2 端到端成本估算（对比 v2.0）
+- **Track A 准流式（火山方舟 `Doubao-Seed-Lite` 关思考）**：由于静止帧跳过、历史帧压缩为 `320×180`、输出从 ~120 tokens JSON 压至 ~10 tokens 单行 DSL，单次输出费用降低约 **85%**，单小时高频大世界采集预计 **¥0.3 ~ ¥0.6**（显著低于 v2.0 高频重试）。
+- **Track B 真流式（Live API）**：按音视频时长计费，具体视平台实时定价与 1~2 FPS 帧率控制而定。
+
+---
+
+## 6. 核心验收指标（KPIs）
+
+| 指标 | v2.0 现状 | v3.0 目标 | 验证方式 |
+| :--- | :--- | :--- | :--- |
+| 人类物理抢占响应延迟 | 无物理抢占（仅 `F12`） | **`< 30 ms`** | `HumanOverrideHook` 单测 + 实机挪鼠抓包日志 |
+| 过期在途指令拦截率 | 0%（同步阻塞） | **`100%`** | 模拟慢响应 + `epoch_id` 变更断言丢弃计数 |
+| `F` 交互拾取准确率 | 盲按 `F`（无确认） | **≥ 90%（OCR 确认目标名）** | 采集实测日志中 `pickup_confirmed` 与背包增量比对 |
+| 3D 水平转向误差 | 固定 `8.5` 系数（漂移大） | **单步 `< 5°`（闭环标定）** | `calibrate-mouse` 实机自动标定报告 |
+| 卡死自主脱困率 | 仅单步 `space` 或换锚点 | **≥ 80% 地形障碍 5s 内绕开** | 山地/树林障碍测试集统计 |
+| 单小时云端成本（Track A） | ~¥0.8~¥2.0（易卡死空烧） | **`≤ ¥0.6 / 小时`** | `trace.jsonl` 与 `CostTracker` 账单 |
