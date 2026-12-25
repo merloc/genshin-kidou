@@ -19,9 +19,6 @@ VALID_OPS: frozenset[str] = frozenset(
         "STEER",
         "COMBAT",
         "LOOT",
-        "TRACK",
-        "TELEPORT",
-        "REVIVE",
         "WAIT",
         "DONE",
         "ASK_BGI",
@@ -145,8 +142,6 @@ def parse_compact_dsl(
         args["reason"] = " ".join(pos)
     elif op == "APPROACH" and pos and "target" not in args:
         args["target"] = " ".join(pos)
-    elif op == "TRACK" and pos and "monster" not in args:
-        args["monster"] = " ".join(pos)
     elif op == "ASK_BGI" and pos and "path" not in args:
         args["path"] = pos[0]
 

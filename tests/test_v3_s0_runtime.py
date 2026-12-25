@@ -306,3 +306,69 @@ def test_agent_runtime_lifecycle_and_config_v3_fields() -> None:
     bus.done_reason = "unit_test_done"
     summary = rt.run_until_done(max_duration_sec=1.0, poll_sec=0.05)
     assert summary.stop_reason == "unit_test_done"
+
+
+def test_wait_fresh_world_state_blocks_until_new_epoch() -> None:
+    import threading
+
+    bus = RuntimeBus()
+    bus.set_world_state(WorldState(ts_mono=1.0, epoch_id=1, screen_state="overworld"))
+
+    def _publish_fresh() -> None:
+        time.sleep(0.05)
+        bus.set_world_state(WorldState(ts_mono=time.monotonic(), epoch_id=2, screen_state="world_map"))
+
+    t0 = time.monotonic()
+    th = threading.Thread(target=_publish_fresh, daemon=True)
+    th.start()
+    ws = bus.wait_fresh_world_state(min_epoch_id=2, min_ts_mono=t0, timeout_sec=0.8, poll_sec=0.015)
+    th.join(timeout=1.0)
+    assert ws is not None and ws.epoch_id == 2 and ws.screen_state == "world_map"
+
+
+def test_combat_in_place_click_preserves_yaw_and_attack_burst() -> None:
+    from src.capture.screen import WindowRect
+    from src.runtime.types import FramePacket
+
+    bus = RuntimeBus()
+    safety = SafetyGuard("f12")
+    driver = WinInputDriver(safety=safety, dry_run=True)
+    servo = ServoController(
+        bus=bus,
+        driver=driver,
+        s0_config=S0Config(yaw_gain_px_per_deg=8.0, max_yaw_rate_dps=180.0, yaw_smoothing_alpha=1.0),
+        hz=60,
+    )
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    rect = WindowRect(hwnd=1, title="原神", left=0, top=0, width=1280, height=720)
+    bus.push_frame(FramePacket(frame_id=1, ts_mono=1.0, bgr=frame, window_rect=rect))
+    bus.publish_intent(
+        MotionIntent(
+            epoch_id=bus.epoch_id,
+            base_frame_ts=1.0,
+            source="combat",
+            ttl_sec=0.5,
+            click_norm_xy=(500, 500),
+            click_button="left",
+            yaw_rate_dps=90.0,
+        )
+    )
+    assert servo.tick(now_mono=1.02) is True
+    assert "mouse_down:left" in driver.action_log
+    assert "mouse_up:left" in driver.action_log
+    assert not any(a.startswith("move_abs:") for a in driver.action_log)
+    assert any(a.startswith("move_rel:") for a in driver.action_log)
+
+    # CombatStepper breaks long attack steps into rapid bursts
+    profiles_dir = Path(__file__).resolve().parent.parent / "src" / "combat" / "profiles"
+    stepper = CombatStepper(profiles_dir=profiles_dir, profile_name="default")
+    ws = WorldState(ts_mono=1.0, epoch_id=1, alive_party_slots=(1, 2, 3, 4))
+    seen_clicks = 0
+    t = 1.0
+    for _ in range(30):
+        it = stepper.step(dt_sec=0.26, world_state=ws, epoch_id=1, now_mono=t)
+        if it is not None and it.click_norm_xy is not None:
+            seen_clicks += 1
+        t += 0.26
+    assert seen_clicks >= 2
+

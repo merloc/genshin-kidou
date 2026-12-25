@@ -7,6 +7,9 @@ config.local.yaml
 # Runtime logs, screenshots & traces
 logs/
 debug/
+.cache/
+assets/models/
+weights/
 
 # Python
 __pycache__/

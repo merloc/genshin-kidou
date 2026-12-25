@@ -63,6 +63,7 @@ class S1PerceptionThread:
         self._prev_screen_state: str = ""
         self._prev_enemy_hp: bool = False
         self._prev_dead_count: int = 0
+        self._prev_has_dets: bool = False
         self._dead_streak: int = 0
         self._tick_idx = 0
         self._stop_event = threading.Event()
@@ -167,16 +168,19 @@ class S1PerceptionThread:
         )
         self.bus.set_world_state(ws)
 
-        # Immediately wake S2 on sharp state transitions (combat start/end, death, screen change).
+        # Immediately wake S2 on sharp state transitions (combat, death, screen change, new detection).
+        has_dets = bool(dets)
         if (
             (screen_state != self._prev_screen_state)
             or (enemy_hp != self._prev_enemy_hp)
             or (dead_cnt > self._prev_dead_count)
+            or (has_dets and not self._prev_has_dets)
         ):
             self.bus.wakeup_event.set()
         self._prev_screen_state = screen_state
         self._prev_enemy_hp = enemy_hp
         self._prev_dead_count = dead_cnt
+        self._prev_has_dets = has_dets
 
         if self.flywheel_recorder is not None:
             self.flywheel_recorder.record_state(ws)

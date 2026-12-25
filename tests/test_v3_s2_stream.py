@@ -193,3 +193,63 @@ def test_hud_v3_snapshot_and_barge_in() -> None:
     assert snap.mode_badge == "PREEMPTED"
     assert bus.epoch_id == 2
     assert bus.drain_user_messages() == ["左转避开悬崖"]
+
+
+def test_ollama_native_no_think_chat_and_clean_protocol_ops() -> None:
+    import io
+    from unittest.mock import patch
+    from src.s2.protocol import VALID_OPS
+    from src.s2.quasi_stream import _ollama_native_chat_url
+
+    # Business state machine ops MUST stay removed from S2 CompactDSL
+    assert "TRACK" not in VALID_OPS
+    assert "TELEPORT" not in VALID_OPS
+    assert "REVIVE" not in VALID_OPS
+    assert "LOOT" in VALID_OPS
+    assert parse_compact_dsl("LOOT ttl=5.0").op == "LOOT"
+
+    assert _ollama_native_chat_url("http://127.0.0.1:11470/v1") == "http://127.0.0.1:11470/api/chat"
+    assert _ollama_native_chat_url("http://127.0.0.1:11470") == "http://127.0.0.1:11470/api/chat"
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            self.close()
+
+    bus = RuntimeBus()
+    bcfg = BackendConfig(
+        name="ollama",
+        base_url="http://127.0.0.1:11470/v1",
+        model="qwen3-vl:4b",
+        api_key_env="",
+        default_api_key="ollama",
+    )
+    brain = QuasiStreamBrain(bus=bus, s2_config=S2Config(), goal_text="刷深渊法师", backend_config=bcfg)
+    assert not hasattr(brain, "fast_policy")
+    assert not hasattr(brain, "on_skill")
+
+    frm = np.full((360, 640, 3), 80, dtype=np.uint8)
+    captured: dict = {}
+
+    def _fake_urlopen(req, timeout=30):
+        captured["url"] = req.full_url
+        captured["body"] = json.loads(req.data.decode("utf-8"))
+        resp = {
+            "message": {"content": "NAV bearing=240 sprint=1 ttl=5.0"},
+            "prompt_eval_count": 320,
+            "eval_count": 12,
+        }
+        return _FakeResp(json.dumps(resp).encode("utf-8"))
+
+    with patch("src.s2.quasi_stream.urllib.request.urlopen", side_effect=_fake_urlopen):
+        text, p_tok, c_tok, lat = brain._call_ollama_native([frm], "test prompt")
+
+    assert captured["url"] == "http://127.0.0.1:11470/api/chat"
+    assert captured["body"]["think"] is False
+    assert captured["body"]["options"]["num_predict"] == 48
+    assert captured["body"]["messages"][-1] == {"role": "assistant", "content": "<think>\n\n</think>\n"}
+    assert text == "NAV bearing=240 sprint=1 ttl=5.0"
+    assert p_tok == 320 and c_tok == 12 and lat >= 0.0
+

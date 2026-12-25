@@ -1,14 +1,58 @@
-"""Unified YOLO11n / YOLO-World detector with gray-zone LOW_CONF_DET flywheel reporting."""
+"""Unified FP16 YOLO-World / YOLO11n detector with self-avatar/HUD filter and Flywheel reporting."""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 import cv2
 import numpy as np
 
 from src.runtime.types import DetectionBox
+
+DEFAULT_GENSHIN_CLASSES: tuple[str, ...] = (
+    "monster",
+    "enemy",
+    "treasure chest",
+    "glowing item",
+    "flower",
+    "crystal",
+    "statue",
+)
+
+_AVATAR_LABELS: frozenset[str] = frozenset({"enemy", "monster", "person", "character", "player"})
+
+
+def _ensure_yolo_cache_env() -> None:
+    """Default YOLO_CONFIG_DIR into repository .cache so C: is not filled."""
+    if not os.environ.get("YOLO_CONFIG_DIR"):
+        repo_root = Path(__file__).resolve().parents[2]
+        cfg_dir = repo_root / ".cache" / "ultralytics"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["YOLO_CONFIG_DIR"] = str(cfg_dir)
+
+
+def filter_hud_and_self_boxes(boxes: Sequence[DetectionBox]) -> list[DetectionBox]:
+    """Drop detections centered inside top-left minimap, top HUD bar, or the player's own avatar."""
+    kept: list[DetectionBox] = []
+    for box in boxes:
+        cx, cy = box.center_norm
+        # Top-left minimap
+        if cx < 170 and cy < 240:
+            continue
+        # Top HUD status strip
+        if cy < 70:
+            continue
+        # Player's own centered 3rd-person avatar column
+        if (
+            box.label.strip().lower() in _AVATAR_LABELS
+            and 435 <= cx <= 565
+            and 400 <= cy <= 780
+        ):
+            continue
+        kept.append(box)
+    return kept
 
 
 def _fallback_color_detectors(frame_bgr: np.ndarray) -> list[DetectionBox]:
@@ -16,7 +60,6 @@ def _fallback_color_detectors(frame_bgr: np.ndarray) -> list[DetectionBox]:
     if frame_bgr is None or frame_bgr.size == 0:
         return []
     h, w = frame_bgr.shape[:2]
-    # Search central lower viewport for bright white-petal specialty / golden drop beacons
     y1, y2 = int(h * 0.25), int(h * 0.85)
     x1, x2 = int(w * 0.12), int(w * 0.88)
     roi = frame_bgr[y1:y2, x1:x2]
@@ -29,7 +72,6 @@ def _fallback_color_detectors(frame_bgr: np.ndarray) -> list[DetectionBox]:
         if area < 90.0 or area > 4500.0:
             continue
         bx, by, bw, bh = cv2.boundingRect(cnt)
-        # Emit at medium-low confidence (0.40) so it naturally feeds Flywheel LOW_CONF_DET curation
         nx1 = int(round(((x1 + bx) / w) * 1000.0))
         ny1 = int(round(((y1 + by) / h) * 1000.0))
         nx2 = int(round(((x1 + bx + bw) / w) * 1000.0))
@@ -40,22 +82,29 @@ def _fallback_color_detectors(frame_bgr: np.ndarray) -> list[DetectionBox]:
 
 
 class TargetDetector:
-    """Lazy Ultralytics YOLO11n wrapper separating confident hits from gray-zone flywheel samples."""
+    """Lazy Ultralytics YOLO-World / YOLO11n wrapper separating confident hits from gray-zone samples."""
 
     def __init__(
         self,
         enabled: bool = False,
         weights_path: str | Path | None = None,
-        conf_threshold: float = 0.55,
-        low_conf_min: float = 0.25,
+        classes: Sequence[str] | None = None,
+        conf_threshold: float = 0.35,
+        low_conf_min: float = 0.20,
+        imgsz: int = 640,
         detector_fn: Callable[[np.ndarray], list[DetectionBox]] | None = None,
     ) -> None:
         self.enabled = bool(enabled)
         self.weights_path = Path(weights_path) if weights_path else None
+        self.classes: tuple[str, ...] = tuple(classes) if classes else DEFAULT_GENSHIN_CLASSES
         self.conf_threshold = float(conf_threshold)
         self.low_conf_min = float(low_conf_min)
+        self.imgsz = max(320, int(imgsz))
         self._detector_fn = detector_fn
         self._model = None
+        self._is_world: bool = False
+        self._device: str = "cpu"
+        self._use_half: bool = False
         self._load_attempted = False
 
     @property
@@ -63,21 +112,57 @@ class TargetDetector:
         if self._detector_fn is not None:
             return "injected"
         if self._model is not None:
-            return "yolo"
+            return "yolo_world" if self._is_world else "yolo"
         return "fallback_glow"
+
+    def set_dynamic_classes(self, classes: list[str]) -> bool:
+        """Update open-vocabulary target prompts on a loaded YOLO-World model."""
+        cleaned = tuple(c.strip() for c in classes if c and c.strip())
+        if not cleaned:
+            return False
+        self.classes = cleaned
+        if self._model is not None and self._is_world:
+            try:
+                self._model.set_classes(list(self.classes))
+                return True
+            except Exception:
+                return False
+        return True
 
     def _ensure_model(self) -> None:
         if not self.enabled or self._detector_fn is not None or self._load_attempted:
             return
         self._load_attempted = True
-        if self.weights_path is None or not self.weights_path.exists():
+        if self.weights_path is None:
             return
+        _ensure_yolo_cache_env()
         try:
+            import torch  # type: ignore
             from ultralytics import YOLO  # type: ignore
 
-            self._model = YOLO(str(self.weights_path))
+            self.weights_path.parent.mkdir(parents=True, exist_ok=True)
+            is_world = "world" in self.weights_path.name.lower()
+            if not self.weights_path.exists():
+                return
+            if is_world:
+                try:
+                    from ultralytics import YOLOWorld  # type: ignore
+
+                    model = YOLOWorld(str(self.weights_path))
+                except Exception:
+                    model = YOLO(str(self.weights_path))
+                model.set_classes(list(self.classes))
+            else:
+                model = YOLO(str(self.weights_path))
+
+            use_cuda = bool(torch.cuda.is_available())
+            self._device = "cuda:0" if use_cuda else "cpu"
+            self._use_half = use_cuda
+            self._is_world = is_world
+            self._model = model
         except Exception:
             self._model = None
+            self._is_world = False
 
     def detect(
         self,
@@ -97,7 +182,12 @@ class TargetDetector:
                 h, w = frame_bgr.shape[:2]
                 try:
                     results = self._model.predict(
-                        frame_bgr, conf=self.low_conf_min, verbose=False
+                        frame_bgr,
+                        conf=self.low_conf_min,
+                        imgsz=self.imgsz,
+                        device=self._device,
+                        half=self._use_half,
+                        verbose=False,
                     )
                     for r in results:
                         names = getattr(r, "names", {})
@@ -123,6 +213,7 @@ class TargetDetector:
         else:
             raw_boxes = _fallback_color_detectors(frame_bgr)
 
-        confident = tuple(b for b in raw_boxes if b.conf >= self.conf_threshold)
-        low_conf = tuple(b for b in raw_boxes if self.low_conf_min <= b.conf < self.conf_threshold)
+        filtered = filter_hud_and_self_boxes(raw_boxes)
+        confident = tuple(b for b in filtered if b.conf >= self.conf_threshold)
+        low_conf = tuple(b for b in filtered if self.low_conf_min <= b.conf < self.conf_threshold)
         return confident, low_conf

@@ -129,10 +129,21 @@ s0:
 
 s1:
   enable_ocr: true
-  enable_depth: false      # M6 装完 optional 依赖后开启（未装自动回退 CV 启发式）
-  enable_detector: false   # M6 装完权重后开启（未装自动回退模板/颜色检测）
+  enable_depth: true       # FP16 Depth Anything V2 Small (L/C/R/脚底悬崖 4 扇区深度)
+  enable_detector: true    # FP16 YOLO-World 开词汇检测 (怪物/宝箱/掉落物/特产)
+  depth_model_id: "depth-anything/Depth-Anything-V2-Small-hf"
+  detector_weights: "assets/models/yolov8s-worldv2.pt"
+  detector_conf: 0.35
+  detector_classes:
+    - "monster"
+    - "enemy"
+    - "treasure chest"
+    - "glowing item"
+    - "flower"
+    - "crystal"
+    - "statue"
   vram_min_free_gb: 1.5    # 4070 Ti 12GB 共存看门狗：余量低于此值自动降频深度/禁用检测
-  grounding_backend: "volcengine_ui_tars"
+  grounding_backend: "ollama"              # 本地优先 qwen3-vl:4b；开通 Ark UI-TARS 后可切 "volcengine_ui_tars"（失败自动回退 ollama）
   grounding_model: "doubao-1-5-ui-tars-250328"
 
 s2:

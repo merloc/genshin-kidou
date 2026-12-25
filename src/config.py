@@ -133,8 +133,20 @@ class S0Config:
 @dataclass
 class S1Config:
     enable_ocr: bool = True
-    enable_depth: bool = False
-    enable_detector: bool = False
+    enable_depth: bool = True
+    enable_detector: bool = True
+    depth_model_id: str = "depth-anything/Depth-Anything-V2-Small-hf"
+    detector_weights: str = "assets/models/yolov8s-worldv2.pt"
+    detector_conf: float = 0.35
+    detector_classes: tuple[str, ...] = (
+        "monster",
+        "enemy",
+        "treasure chest",
+        "glowing item",
+        "flower",
+        "crystal",
+        "statue",
+    )
     vram_min_free_gb: float = 1.5
     grounding_backend: str = "volcengine_ui_tars"
     grounding_model: str = "doubao-1-5-ui-tars-250328"
@@ -373,10 +385,20 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     )
 
     raw_s1 = data.get("s1", {})
+    raw_det_classes = raw_s1.get("detector_classes")
+    det_classes = (
+        tuple(str(c).strip() for c in raw_det_classes if str(c).strip())
+        if isinstance(raw_det_classes, (list, tuple)) and raw_det_classes
+        else S1Config.detector_classes
+    )
     s1 = S1Config(
         enable_ocr=bool(raw_s1.get("enable_ocr", True)),
-        enable_depth=bool(raw_s1.get("enable_depth", False)),
-        enable_detector=bool(raw_s1.get("enable_detector", False)),
+        enable_depth=bool(raw_s1.get("enable_depth", True)),
+        enable_detector=bool(raw_s1.get("enable_detector", True)),
+        depth_model_id=str(raw_s1.get("depth_model_id", "depth-anything/Depth-Anything-V2-Small-hf")),
+        detector_weights=str(raw_s1.get("detector_weights", "assets/models/yolov8s-worldv2.pt")),
+        detector_conf=float(raw_s1.get("detector_conf", 0.35)),
+        detector_classes=det_classes,
         vram_min_free_gb=float(raw_s1.get("vram_min_free_gb", 1.5)),
         grounding_backend=str(raw_s1.get("grounding_backend", "volcengine_ui_tars")),
         grounding_model=str(raw_s1.get("grounding_model", "doubao-1-5-ui-tars-250328")),

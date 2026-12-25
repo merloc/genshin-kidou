@@ -110,6 +110,18 @@ class VisualServo:
                 if abs(dx_norm) > 65:
                     lock_yaw = max(-135.0, min(135.0, dx_norm * 0.35))
                 lock_move_y = 0.35
+            elif state.detections:
+                enemy_boxes = [
+                    b
+                    for b in state.detections
+                    if any(k in b.label.lower() for k in ("enemy", "monster", "abyss", "hilichurl", "slime"))
+                ]
+                if enemy_boxes:
+                    best = max(enemy_boxes, key=lambda b: b.conf * max(1, b.area_norm))
+                    dx_norm = best.center_norm[0] - 500
+                    if abs(dx_norm) > 65:
+                        lock_yaw = max(-135.0, min(135.0, dx_norm * 0.35))
+                    lock_move_y = 0.55
             elif state.marker_angle_deg is not None and state.heading_deg is not None:
                 err = shortest_angle_diff(state.heading_deg, float(state.marker_angle_deg))
                 if abs(err) > 12.0:
@@ -275,7 +287,6 @@ class VisualServo:
             if (
                 state.depth_sectors is not None
                 and state.depth_sectors[1] < self.obstacle_threshold
-                and state.stuck_score >= 0.65
             ):
                 side = choose_avoidance_side(state.depth_sectors, bias)
                 move_x = side * 0.85

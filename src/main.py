@@ -971,14 +971,13 @@ def cmd_agent(
     from src.s0.servo import ServoController
     from src.s1.depth import DepthObstacleEstimator
     from src.s1.detector import TargetDetector
-    from src.s1.grounding import UIGrounder
+    from src.s1.grounding import UIGrounder, build_vlm_grounder
     from src.s1.ocr import PickupOCR
     from src.s1.perception import S1PerceptionThread
     from src.s1.visual_servo import VisualServo
     from src.s1.vram_guard import VramWatchdog
     from src.s2.knowledge import MaterialKnowledgeBase
     from src.s2.quasi_stream import QuasiStreamBrain
-    from src.s2.skills import V3SkillExecutor
 
     if not dry_run and not skip_admin_check and not is_admin():
         console.print("[bold red]错误：v3.0 agent 实机运行需要管理员权限，或使用 --dry-run。[/bold red]")
@@ -1053,13 +1052,34 @@ def cmd_agent(
         profile_name=profile_name or cfg.combat.default_profile,
     )
     ocr = PickupOCR(enabled=cfg.s1.enable_ocr)
-    depth = DepthObstacleEstimator(enabled=cfg.s1.enable_depth)
+    depth = DepthObstacleEstimator(
+        enabled=(cfg.s1.enable_depth and not dry_run),
+        model_id=cfg.s1.depth_model_id,
+    )
     detector = TargetDetector(
-        enabled=cfg.s1.enable_detector,
+        enabled=(cfg.s1.enable_detector and not dry_run),
+        weights_path=cfg.project_root / cfg.s1.detector_weights,
+        classes=cfg.s1.detector_classes,
+        conf_threshold=cfg.s1.detector_conf,
         low_conf_min=cfg.flywheel.low_conf_min,
     )
-    grounder = UIGrounder(templates_dir=cfg.project_root / "assets" / "templates" / "monsters")
+    if dry_run:
+        vlm_ground_fn, vlm_ground_src = (None, "dry_run")
+    else:
+        vlm_ground_fn, vlm_ground_src = build_vlm_grounder(cfg)
+    grounder = UIGrounder(
+        templates_dir=cfg.project_root / "assets" / "templates" / "monsters",
+        vlm_ground_fn=vlm_ground_fn,
+        vlm_source_name=vlm_ground_src,
+    )
     vram_guard = VramWatchdog(min_free_gb=cfg.s1.vram_min_free_gb)
+    vram_init = vram_guard.check(force=True)
+    vram_str = f"{vram_init.free_gb:.2f}GB free" if vram_init.free_gb is not None else "n/a"
+    console.print(
+        f"[dim]S1 感知: OCR={cfg.s1.enable_ocr} | Depth={'ON' if depth.enabled else 'OFF'}({cfg.s1.depth_model_id}) | "
+        f"Detector={'ON' if detector.enabled else 'OFF'}({cfg.s1.detector_weights}) | "
+        f"Grounding={vlm_ground_src} | VRAM={vram_str}[/dim]"
+    )
     s1 = S1PerceptionThread(
         bus=bus,
         game_config=cfg.game,
@@ -1072,24 +1092,6 @@ def cmd_agent(
         hz=cfg.runtime.s1_hz,
     )
 
-    primitives = ActionPrimitives(
-        driver=driver,
-        control_config=cfg.control,
-        window_rect_provider=(
-            (lambda: WindowRect(hwnd=0, title="DryRun", left=0, top=0, width=cfg.game.target_width, height=cfg.game.target_height))
-            if dry_run
-            else (lambda: find_game_window(cfg.game.window_titles))
-        ),
-    )
-    skills = V3SkillExecutor(
-        bus=bus,
-        driver=driver,
-        primitives=primitives,
-        app_config=cfg,
-        ocr=ocr,
-        log_dir=agent_log_dir,
-        on_event=lambda m: console.print(f"[magenta]{m}[/magenta]"),
-    )
     milestone_snaps = {"combat": False, "pickup": 0}
 
     def _on_s2_cmd(cmd: Any) -> None:
@@ -1097,19 +1099,17 @@ def cmd_agent(
         heading_s = f"{ws_now.heading_deg:.0f}°" if ws_now and ws_now.heading_deg is not None else "-"
         items_s = list(ws_now.interact_items) if ws_now else []
         scr_s = ws_now.screen_state if ws_now else "-"
+        dets_s = len(ws_now.detections) if ws_now else 0
         console.print(
             f"[cyan][S2 E{cmd.epoch_id}][/cyan] op=[bold]{cmd.op}[/bold] raw={cmd.raw!r} "
-            f"| lat={s2.last_latency_sec:.2f}s | scr={scr_s} heading={heading_s} F={items_s} | cost=¥{s2.cost_tracker.total_cost_cny:.4f}"
+            f"| lat={s2.last_latency_sec:.2f}s | scr={scr_s} heading={heading_s} dets={dets_s} F={items_s} | cost=¥{s2.cost_tracker.total_cost_cny:.4f}"
         )
         if cmd.op == "COMBAT":
-            skills.last_combat_ts = time.monotonic()
             if agent_log_dir is not None and not milestone_snaps["combat"]:
                 pkt_c = bus.get_latest_frame()
                 if pkt_c is not None:
                     cv2.imwrite(str(agent_log_dir / "combat_start.jpg"), pkt_c.bgr)
                     milestone_snaps["combat"] = True
-        elif cmd.op == "LOOT":
-            skills.loot_started_ts = time.monotonic()
         if hud is not None:
             hud.update(mode_badge="VLM", last_action=f"{cmd.op}: {cmd.raw[:60]}")
 
@@ -1127,9 +1127,6 @@ def cmd_agent(
         infer_fn=infer_fn,
         on_command=_on_s2_cmd,
         on_bgi_request=(lambda path: bool(bridge.enqueue(path))) if bridge is not None else None,
-        on_skill=(None if dry_run else (lambda cmd: skills.execute(cmd.op, cmd.args))),
-        extra_state_provider=skills.format_extra_state,
-        fast_policy=(None if dry_run else (lambda st: skills.suggest_command(st, goal))),
     )
 
     runtime = AgentRuntime(

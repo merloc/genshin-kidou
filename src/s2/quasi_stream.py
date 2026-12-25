@@ -74,9 +74,6 @@ class QuasiStreamBrain:
         infer_fn: Callable[[list[np.ndarray], str], tuple[str, int, int, float]] | None = None,
         on_command: Callable[[CompactCommand], None] | None = None,
         on_bgi_request: Callable[[str], bool] | None = None,
-        on_skill: Callable[[CompactCommand], tuple[bool, str]] | None = None,
-        extra_state_provider: Callable[[], str] | None = None,
-        fast_policy: Callable[[WorldState], CompactCommand | None] | None = None,
     ) -> None:
         self.bus = bus
         self.s2_config = s2_config
@@ -97,9 +94,6 @@ class QuasiStreamBrain:
         self._infer_fn = infer_fn
         self.on_command = on_command
         self.on_bgi_request = on_bgi_request
-        self.on_skill = on_skill
-        self.extra_state_provider = extra_state_provider
-        self.fast_policy = fast_policy
         self.last_latency_sec: float = 0.0
 
         self._cmd_q: queue.Queue[CompactCommand] = queue.Queue()
@@ -291,37 +285,18 @@ class QuasiStreamBrain:
 
         hint = self.knowledge.format_hint(self.goal_text)
         mem_ctx = self.memory.render_prompt_context()
-        extra_state = ""
-        if self.extra_state_provider is not None:
-            try:
-                extra_state = str(self.extra_state_provider() or "").strip()
-            except Exception:
-                extra_state = ""
         user_prompt = "\n".join(
             p
             for p in [
                 f"Goal: {self.goal_text}",
                 hint,
                 format_world_state_summary(state),
-                extra_state,
                 mem_ctx,
                 f"User interrupt: {user_msgs[-1]}" if user_msgs else "",
                 "Reply with exactly 1 CompactDSL line.",
             ]
             if p
         )
-
-        if self.fast_policy is not None and self._infer_fn is None and state is not None and not user_msgs and not has_preempt:
-            fast_cmd = self.fast_policy(state)
-            if fast_cmd is not None:
-                self.last_latency_sec = 0.0
-                self._steps_done += 1
-                self.memory.add_event(f"fast:{fast_cmd.raw or fast_cmd.op}")
-                self._cmd_q.put(fast_cmd)
-                if self.on_command is not None:
-                    self.on_command(fast_cmd)
-                self._dispatch_command(fast_cmd, req_epoch)
-                return fast_cmd
 
         if self._infer_fn is not None:
             raw_text, p_tok, c_tok, lat = self._infer_fn(imgs, user_prompt)
@@ -365,17 +340,6 @@ class QuasiStreamBrain:
             self.bus.set_bgi_locked(True, f"path={path}")
             if self.on_bgi_request is not None and path:
                 self.on_bgi_request(path)
-        elif cmd.op in ("REVIVE", "TRACK", "TELEPORT") and self.on_skill is not None:
-            ok, note = self.on_skill(cmd)
-            self.memory.add_feedback(
-                ExecutionFeedback(
-                    epoch_id=self.bus.epoch_id,
-                    ts_mono=time.monotonic(),
-                    last_command=cmd.raw,
-                    note=f"skill_{cmd.op.lower()}:ok={ok}:{note}",
-                )
-            )
-            self.bus.wakeup_event.set()
         elif cmd.op not in ("NOOP",):
             ttl = float(cmd.args.get("ttl", 4.0))
             self.bus.set_subgoal(
