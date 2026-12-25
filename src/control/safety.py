@@ -39,11 +39,28 @@ class SafetyGuard:
         self._held_keys: set[str] = set()
         self._held_mouse: set[str] = set()
         self._release_callbacks: list[Callable[[], None]] = []
+        self._preempt_callbacks: list[Callable[[str], None]] = []
         self._listener = None
 
     def register_release_callback(self, callback: Callable[[], None]) -> None:
         with self._lock:
             self._release_callbacks.append(callback)
+
+    def register_preempt_callback(self, callback: Callable[[str], None]) -> None:
+        """Register a listener invoked when human preemption interrupts active automation."""
+        with self._lock:
+            self._preempt_callbacks.append(callback)
+
+    def notify_preempt(self, reason: str = "human_override") -> None:
+        """Release all held inputs and notify preemption listeners without latching stop_event."""
+        self.release_all()
+        with self._lock:
+            callbacks = list(self._preempt_callbacks)
+        for cb in callbacks:
+            try:
+                cb(reason)
+            except Exception:
+                pass
 
     def mark_key_down(self, key: str) -> None:
         with self._lock:

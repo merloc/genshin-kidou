@@ -881,6 +881,67 @@ def cmd_benchmark_backends(
     return 0
 
 
+def cmd_calibrate_mouse(
+    cfg: AppConfig,
+    dry_run: bool,
+    skip_admin_check: bool,
+    save: bool,
+) -> int:
+    from src.runtime.calibration import MouseCalibrator, save_yaw_gain_to_local_config
+    import numpy as np
+
+    if not dry_run and not skip_admin_check and not is_admin():
+        console.print("[bold red]错误：实机标定需要管理员权限，或使用 --dry-run。[/bold red]")
+        return 1
+
+    safety = SafetyGuard(stop_key=cfg.control.emergency_stop_key)
+    driver = WinInputDriver(safety=safety, dry_run=dry_run)
+    safety.start_hotkey_listener()
+    try:
+        if dry_run:
+            heading = {"deg": 0.0}
+
+            def _cap_mm():
+                return np.zeros((160, 160, 3), dtype=np.uint8)
+
+            def _move(dx: int, _dy: int) -> None:
+                heading["deg"] = (heading["deg"] + dx / cfg.s0.yaw_gain_px_per_deg) % 360.0
+
+            cal = MouseCalibrator(
+                capture_minimap=_cap_mm,
+                move_mouse_rel=_move,
+                sleep_fn=lambda _s: None,
+                heading_detector=lambda _img: heading["deg"],
+            )
+        else:
+            focus_game_window(cfg.game.window_titles)
+            capturer = ScreenCapturer(cfg.game)
+            cal = MouseCalibrator(
+                capture_minimap=lambda: crop_minimap(
+                    capturer.capture_game(fallback_fullscreen=False).target_bgr,
+                    cfg.game.minimap_roi,
+                ),
+                move_mouse_rel=lambda dx, dy: driver.move_mouse_rel(dx, dy, steps=4, step_delay=0.01),
+            )
+        result = cal.run()
+        saved_msg = ""
+        if save and not dry_run:
+            path = save_yaw_gain_to_local_config(cfg.project_root, result.yaw_gain_px_per_deg)
+            saved_msg = f"\n已写入: {path}"
+        console.print(
+            Panel(
+                f"yaw_gain_px_per_deg = [bold green]{result.yaw_gain_px_per_deg:.4f}[/bold green]\n"
+                f"median_abs_err = {result.median_abs_err_deg:.2f}° (samples={len(result.samples)})"
+                f"{saved_msg}",
+                title="S0 鼠标灵敏度闭环标定结果",
+            )
+        )
+        return 0
+    finally:
+        driver.release_all()
+        safety.stop_hotkey_listener()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kidou", description="genshin-kidou CLI")
     parser.add_argument("--config", default=None, help="config.yaml 路径（默认当前目录）")
@@ -974,6 +1035,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--synthetic", action="store_true", help="使用内置合成原神 UI 画面测试（无需开游戏）")
     p_bench.add_argument("--rounds", type=int, default=1, help="每个后端重复请求次数（默认 1）")
     p_bench.add_argument("--prompt", default=None, help="自定义测试指令")
+
+    p_cal = sub.add_parser("calibrate-mouse", help="v3.0 S0 鼠标水平转向灵敏度闭环标定")
+    p_cal.add_argument("--dry-run", action="store_true", help="仅模拟标定流程")
+    p_cal.add_argument("--skip-admin-check", action="store_true", help="跳过管理员权限拦截")
+    p_cal.add_argument("--no-save", action="store_true", help="不写入 config.local.yaml")
 
     return parser
 
@@ -1077,6 +1143,13 @@ def main(argv: list[str] | None = None) -> int:
             synthetic=args.synthetic,
             rounds=args.rounds,
             prompt=args.prompt,
+        )
+    if args.command == "calibrate-mouse":
+        return cmd_calibrate_mouse(
+            cfg,
+            dry_run=args.dry_run,
+            skip_admin_check=args.skip_admin_check,
+            save=not args.no_save,
         )
     return 0
 

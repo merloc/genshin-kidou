@@ -113,6 +113,65 @@ class HudConfig:
 
 
 @dataclass
+class RuntimeConfig:
+    mode: str = "v2"
+    capture_fps: int = 30
+    servo_hz: int = 60
+    s1_hz: int = 12
+
+
+@dataclass
+class S0Config:
+    human_override_enabled: bool = True
+    mouse_preempt_px: int = 18
+    override_cooldown_sec: float = 2.0
+    yaw_gain_px_per_deg: float = 8.5
+    max_yaw_rate_dps: float = 180.0
+    yaw_smoothing_alpha: float = 0.35
+
+
+@dataclass
+class S1Config:
+    enable_ocr: bool = True
+    enable_depth: bool = False
+    enable_detector: bool = False
+    vram_min_free_gb: float = 1.5
+    grounding_backend: str = "volcengine_ui_tars"
+    grounding_model: str = "doubao-1-5-ui-tars-250328"
+
+
+@dataclass
+class S2Config:
+    transport: str = "quasi_stream"
+    primary_verify_backend: str = "ollama"
+    local_frame_size: tuple[int, int] = (640, 360)
+    history_frames: int = 2
+    history_size: tuple[int, int] = (320, 180)
+    current_size: tuple[int, int] = (960, 540)
+    min_interval_sec: float = 0.8
+    max_idle_sec: float = 3.5
+    motion_gate_threshold: float = 2.0
+    compact_every_steps: int = 12
+
+
+@dataclass
+class FlywheelConfig:
+    enabled: bool = True
+    output_dir: str = "logs/flywheel"
+    ring_buffer_sec: float = 5.0
+    clip_cooldown_sec: float = 4.0
+    low_conf_min: float = 0.25
+    low_conf_max: float = 0.55
+
+
+@dataclass
+class BgiBridgeConfig:
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = 18765
+
+
+@dataclass
 class AppConfig:
     active_backend: str
     backends: dict[str, BackendConfig]
@@ -125,6 +184,12 @@ class AppConfig:
     navigation: NavigationConfig = field(default_factory=NavigationConfig)
     world_hunt: WorldHuntConfig = field(default_factory=WorldHuntConfig)
     hud: HudConfig = field(default_factory=HudConfig)
+    runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
+    s0: S0Config = field(default_factory=S0Config)
+    s1: S1Config = field(default_factory=S1Config)
+    s2: S2Config = field(default_factory=S2Config)
+    flywheel: FlywheelConfig = field(default_factory=FlywheelConfig)
+    bgi_bridge: BgiBridgeConfig = field(default_factory=BgiBridgeConfig)
 
     def get_backend(self, name: str | None = None) -> BackendConfig:
         target = name or self.active_backend
@@ -289,6 +354,68 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         oculus_beep=bool(raw_hud.get("oculus_beep", True)),
     )
 
+    raw_rt = data.get("runtime", {})
+    runtime = RuntimeConfig(
+        mode=str(raw_rt.get("mode", "v2")),
+        capture_fps=int(raw_rt.get("capture_fps", 30)),
+        servo_hz=int(raw_rt.get("servo_hz", 60)),
+        s1_hz=int(raw_rt.get("s1_hz", 12)),
+    )
+
+    raw_s0 = data.get("s0", {})
+    s0 = S0Config(
+        human_override_enabled=bool(raw_s0.get("human_override_enabled", True)),
+        mouse_preempt_px=int(raw_s0.get("mouse_preempt_px", 18)),
+        override_cooldown_sec=float(raw_s0.get("override_cooldown_sec", 2.0)),
+        yaw_gain_px_per_deg=float(raw_s0.get("yaw_gain_px_per_deg", control.mouse_sensitivity_scale)),
+        max_yaw_rate_dps=float(raw_s0.get("max_yaw_rate_dps", 180.0)),
+        yaw_smoothing_alpha=float(raw_s0.get("yaw_smoothing_alpha", 0.35)),
+    )
+
+    raw_s1 = data.get("s1", {})
+    s1 = S1Config(
+        enable_ocr=bool(raw_s1.get("enable_ocr", True)),
+        enable_depth=bool(raw_s1.get("enable_depth", False)),
+        enable_detector=bool(raw_s1.get("enable_detector", False)),
+        vram_min_free_gb=float(raw_s1.get("vram_min_free_gb", 1.5)),
+        grounding_backend=str(raw_s1.get("grounding_backend", "volcengine_ui_tars")),
+        grounding_model=str(raw_s1.get("grounding_model", "doubao-1-5-ui-tars-250328")),
+    )
+
+    raw_s2 = data.get("s2", {})
+    lfs = raw_s2.get("local_frame_size", [640, 360])
+    hs = raw_s2.get("history_size", [320, 180])
+    cs = raw_s2.get("current_size", [960, 540])
+    s2 = S2Config(
+        transport=str(raw_s2.get("transport", "quasi_stream")),
+        primary_verify_backend=str(raw_s2.get("primary_verify_backend", "ollama")),
+        local_frame_size=(int(lfs[0]), int(lfs[1])),
+        history_frames=int(raw_s2.get("history_frames", 2)),
+        history_size=(int(hs[0]), int(hs[1])),
+        current_size=(int(cs[0]), int(cs[1])),
+        min_interval_sec=float(raw_s2.get("min_interval_sec", 0.8)),
+        max_idle_sec=float(raw_s2.get("max_idle_sec", 3.5)),
+        motion_gate_threshold=float(raw_s2.get("motion_gate_threshold", 2.0)),
+        compact_every_steps=int(raw_s2.get("compact_every_steps", 12)),
+    )
+
+    raw_fw = data.get("flywheel", {})
+    flywheel = FlywheelConfig(
+        enabled=bool(raw_fw.get("enabled", True)),
+        output_dir=str(raw_fw.get("output_dir", "logs/flywheel")),
+        ring_buffer_sec=float(raw_fw.get("ring_buffer_sec", 5.0)),
+        clip_cooldown_sec=float(raw_fw.get("clip_cooldown_sec", 4.0)),
+        low_conf_min=float(raw_fw.get("low_conf_min", 0.25)),
+        low_conf_max=float(raw_fw.get("low_conf_max", 0.55)),
+    )
+
+    raw_bgi = data.get("bgi_bridge", {})
+    bgi_bridge = BgiBridgeConfig(
+        enabled=bool(raw_bgi.get("enabled", False)),
+        host=str(raw_bgi.get("host", "127.0.0.1")),
+        port=int(raw_bgi.get("port", 18765)),
+    )
+
     env_backend = os.getenv("KIDOU_BACKEND", "").strip()
     if env_backend:
         active_backend = env_backend
@@ -312,6 +439,12 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         navigation=navigation,
         world_hunt=world_hunt,
         hud=hud,
+        runtime=runtime,
+        s0=s0,
+        s1=s1,
+        s2=s2,
+        flywheel=flywheel,
+        bgi_bridge=bgi_bridge,
     )
 
 

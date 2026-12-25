@@ -27,6 +27,7 @@ from src.nav.screen_state import (
     crop_handbook_slot_template,
     crop_handbook_title,
     detect_handbook_monster_slots,
+    detect_revive_modal,
     find_nearest_teleport_to_monster,
     is_handbook_hunt_tab_active,
     is_handbook_stop_tracking_button,
@@ -322,9 +323,10 @@ class WorldHuntTask:
                                 float(xhsv[:, :, 2].mean()),
                             )
                             if 80.0 <= xh <= 112.0 and 45.0 <= xs <= 130.0 and 65.0 <= xv <= 145.0:
-                                fast_action = "fast_switch_hunt_tab"
-                                fast_result = self.primitives.click_ui(150, 495, button="left")
-                                fast_settle = 0.85
+                                result_text += " -> switch_hunt_tab: " + self.primitives.click_ui(
+                                    150, 495, button="left"
+                                )
+                                settle_after = 0.85
 
                     elif screen == "handbook" and hasattr(self.brain_client, "read_text_from_crop"):
                         title_crop = crop_handbook_title(img_bgr)
@@ -582,19 +584,31 @@ class WorldHuntTask:
                                     ).target_bgr
                                 post_mm = crop_minimap(post_img, self.app_config.game.minimap_roi)
                                 post_marker = detect_yellow_tracking_marker(post_mm)
-                                shifted = _marker_shifted(marker, post_marker)
+                                if detect_revive_modal(post_img):
+                                    self.primitives.press_key("esc", count=1)
+                                    fast_result += " | 检测到复苏弹窗，已按 ESC 关闭且不计入清理"
+                                    last_nav_unclear = True
+                                    shifted = False
+                                else:
+                                    shifted = _marker_shifted(marker, post_marker)
                                 if shifted and not getattr(self.primitives.driver, "dry_run", False):
                                     # Double-check after 0.4s to avoid transient occlusion false clears
                                     safety.sleep(0.4)
                                     post_img2 = self.capturer.capture_game(
                                         fallback_fullscreen=self.fallback_fullscreen
                                     ).target_bgr
-                                    post_mm2 = crop_minimap(
-                                        post_img2, self.app_config.game.minimap_roi
-                                    )
-                                    post_marker2 = detect_yellow_tracking_marker(post_mm2)
-                                    shifted = _marker_shifted(marker, post_marker2)
-                                    post_img = post_img2
+                                    if detect_revive_modal(post_img2):
+                                        self.primitives.press_key("esc", count=1)
+                                        fast_result += " | 复核时检测到复苏弹窗，已按 ESC 关闭"
+                                        shifted = False
+                                        post_img = post_img2
+                                    else:
+                                        post_mm2 = crop_minimap(
+                                            post_img2, self.app_config.game.minimap_roi
+                                        )
+                                        post_marker2 = detect_yellow_tracking_marker(post_mm2)
+                                        shifted = _marker_shifted(marker, post_marker2)
+                                        post_img = post_img2
                                 if not has_enemy_hp_hint(post_img) and shifted:
                                     camps_cleared += 1
                                     steps_in_current_camp = 0
@@ -847,9 +861,10 @@ class WorldHuntTask:
                                 float(xhsv[:, :, 2].mean()),
                             )
                             if 80.0 <= xh <= 112.0 and 45.0 <= xs <= 130.0 and 65.0 <= xv <= 145.0:
-                                fast_action = "fast_switch_hunt_tab"
-                                fast_result = self.primitives.click_ui(150, 495, button="left")
-                                fast_settle = 0.85
+                                result_text += " -> switch_hunt_tab: " + self.primitives.click_ui(
+                                    150, 495, button="left"
+                                )
+                                settle_after = 0.85
 
                     elif screen == "world_map":
                         last_teleport_norm = (cx, cy)

@@ -170,6 +170,99 @@ def count_dead_party_members(frame_bgr: np.ndarray) -> int:
     return max(0, 3 - alive_off_field)
 
 
+def get_alive_party_slots(frame_bgr: np.ndarray) -> list[int]:
+    """Return alive party slot numbers (1..4) estimated from right-side mini green HP bars.
+
+    When the frame is not a clear overworld HUD frame, safely falls back to [1, 2, 3, 4].
+    """
+    if frame_bgr is None or frame_bgr.size == 0:
+        return [1, 2, 3, 4]
+    h, w = frame_bgr.shape[:2]
+    hp_strip = frame_bgr[int(h * 0.932) : int(h * 0.952), int(w * 0.42) : int(w * 0.58)]
+    if hp_strip.size == 0:
+        return [1, 2, 3, 4]
+    hp_hsv = cv2.cvtColor(hp_strip, cv2.COLOR_BGR2HSV)
+    green_hp = float(
+        np.mean(
+            (hp_hsv[:, :, 0] >= 30)
+            & (hp_hsv[:, :, 0] <= 65)
+            & (hp_hsv[:, :, 1] > 100)
+            & (hp_hsv[:, :, 2] > 130)
+        )
+    )
+    if green_hp <= 0.15:
+        return [1, 2, 3, 4]
+
+    scale_area = (w / 1280.0) * (h / 720.0)
+    min_green_px = max(12, int(round(40 * scale_area)))
+    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    bands = [(0.265, 0.295), (0.352, 0.382), (0.438, 0.468), (0.524, 0.554)]
+    alive: list[int] = []
+    dead_off_field = 0
+    for idx, (y1, y2) in enumerate(bands, start=1):
+        roi = hsv[int(h * y1) : int(h * y2), int(w * 0.870) : int(w * 0.918)]
+        if roi.size == 0:
+            alive.append(idx)
+            continue
+        g = int(
+            np.sum(
+                (roi[:, :, 0] >= 32)
+                & (roi[:, :, 0] <= 70)
+                & (roi[:, :, 1] >= 80)
+                & (roi[:, :, 2] >= 120)
+            )
+        )
+        if g >= min_green_px:
+            alive.append(idx)
+        else:
+            dead_off_field += 1
+    # Note: the active on-field character has its HP bar at the bottom center (not on the right),
+    # so exactly 1 missing right-side bar is normal (the active slot). When >=2 bars are missing,
+    # we keep only slots with confirmed bars plus the first missing slot as a conservative hint.
+    if dead_off_field <= 1:
+        return [1, 2, 3, 4]
+    return alive if alive else [1]
+
+
+def detect_revive_modal(frame_bgr: np.ndarray) -> bool:
+    """Detect Genshin's dimmed '使用道具复苏角色' modal dialog to prevent false camp-clear counts."""
+    if frame_bgr is None or frame_bgr.size == 0:
+        return False
+    h, w = frame_bgr.shape[:2]
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+
+    # Outer screen is darkened behind the modal dialog.
+    border_top = gray[: max(1, int(h * 0.12)), :]
+    border_left = gray[:, : max(1, int(w * 0.12))]
+    border_right = gray[:, min(w - 1, int(w * 0.88)) :]
+    border_mean = float(
+        (border_top.mean() + border_left.mean() + border_right.mean()) / 3.0
+    )
+    if border_mean > 115.0:
+        return False
+
+    # Centered modal card: brighter than dimmed outer border or distinct dark slate box with light buttons.
+    center = frame_bgr[int(h * 0.28) : int(h * 0.72), int(w * 0.28) : int(w * 0.72)]
+    btn_band = frame_bgr[int(h * 0.60) : int(h * 0.74), int(w * 0.30) : int(w * 0.70)]
+    if center.size == 0 or btn_band.size == 0:
+        return False
+
+    center_gray = cv2.cvtColor(center, cv2.COLOR_BGR2GRAY)
+    center_mean = float(center_gray.mean())
+    center_std = float(center_gray.std())
+    if center_mean < 35.0 or center_mean > 165.0:
+        return False
+
+    # Typical modal has a dark slate card (~55-95 gray) distinctly elevated from dimmed background
+    # AND two cream/white pill buttons (取消 / 确认) near the bottom of the dialog.
+    btn_hsv = cv2.cvtColor(btn_band, cv2.COLOR_BGR2HSV)
+    light_btn_ratio = float(np.mean((btn_hsv[:, :, 1] < 55) & (btn_hsv[:, :, 2] > 185)))
+    if light_btn_ratio >= 0.08 and (center_mean - border_mean >= 10.0 or center_std >= 28.0):
+        # Exclude bright cream Handbook / Teleport screens (which also have high center_mean > 165)
+        return True
+    return False
+
+
 def is_gliding_or_climbing(frame_bgr: np.ndarray) -> bool:
     """Detect active stamina wheel or bottom-right Space prompt while gliding/climbing."""
     if frame_bgr is None or frame_bgr.size == 0:

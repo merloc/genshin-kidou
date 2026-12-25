@@ -111,3 +111,51 @@ hud:
   position: "top_right"   # top_right | top_left | bottom_right
   click_reticle: true
   oculus_beep: true
+
+# --- v3.0 异步架构配置 ---
+runtime:
+  mode: "v2"               # v2 (兼容旧任务) | v3 (异步 S2+S1+S0)
+  capture_fps: 30
+  servo_hz: 60
+  s1_hz: 12
+
+s0:
+  human_override_enabled: true
+  mouse_preempt_px: 18
+  override_cooldown_sec: 2.0
+  yaw_gain_px_per_deg: 8.5 # 可由 calibrate-mouse 自动写入 config.local.yaml
+  max_yaw_rate_dps: 180.0
+  yaw_smoothing_alpha: 0.35
+
+s1:
+  enable_ocr: true
+  enable_depth: false      # M6 装完 optional 依赖后开启（未装自动回退 CV 启发式）
+  enable_detector: false   # M6 装完权重后开启（未装自动回退模板/颜色检测）
+  vram_min_free_gb: 1.5    # 4070 Ti 12GB 共存看门狗：余量低于此值自动降频深度/禁用检测
+  grounding_backend: "volcengine_ui_tars"
+  grounding_model: "doubao-1-5-ui-tars-250328"
+
+s2:
+  transport: "quasi_stream"         # quasi_stream | gemini_live | volc_vertc
+  primary_verify_backend: "ollama"  # Phase 1 先以本地 qwen3-vl:4b 验证，稳定后再切 volcengine
+  local_frame_size: [640, 360]      # 本地 4B 纯文本 DSL 单帧尺寸（控 KV-Cache）
+  history_frames: 2
+  history_size: [320, 180]
+  current_size: [960, 540]
+  min_interval_sec: 0.8
+  max_idle_sec: 3.5
+  motion_gate_threshold: 2.0
+  compact_every_steps: 12
+
+flywheel:
+  enabled: true
+  output_dir: "logs/flywheel"
+  ring_buffer_sec: 5.0
+  clip_cooldown_sec: 4.0
+  low_conf_min: 0.25
+  low_conf_max: 0.55
+
+bgi_bridge:
+  enabled: false
+  host: "127.0.0.1"
+  port: 18765

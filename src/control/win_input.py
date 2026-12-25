@@ -102,6 +102,10 @@ SCAN_CODES: dict[str, int] = {
 
 EXTENDED_KEYS: set[str] = {"up", "down", "left", "right"}
 
+# Magic tag stamped into dwExtraInfo for every synthetic SendInput event ("KIDO")
+# so HumanOverrideHook can distinguish AI-injected events from real human input.
+KIDOU_INJECT_MAGIC = 0x4B49444F
+
 ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
 
 
@@ -180,7 +184,13 @@ class WinInputDriver:
         self.action_log.append(f"key_down:{key.lower()}")
         inp = INPUT(
             type=INPUT_KEYBOARD,
-            ki=KEYBDINPUT(wVk=0, wScan=scan, dwFlags=KEYEVENTF_SCANCODE | ext, time=0, dwExtraInfo=0),
+            ki=KEYBDINPUT(
+                wVk=0,
+                wScan=scan,
+                dwFlags=KEYEVENTF_SCANCODE | ext,
+                time=0,
+                dwExtraInfo=KIDOU_INJECT_MAGIC,
+            ),
         )
         self._send_input(inp)
 
@@ -197,7 +207,7 @@ class WinInputDriver:
                 wScan=scan,
                 dwFlags=KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP | ext,
                 time=0,
-                dwExtraInfo=0,
+                dwExtraInfo=KIDOU_INJECT_MAGIC,
             ),
         )
         self._send_input(inp)
@@ -236,7 +246,7 @@ class WinInputDriver:
                 mouseData=0,
                 dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                 time=0,
-                dwExtraInfo=0,
+                dwExtraInfo=KIDOU_INJECT_MAGIC,
             ),
         )
         self._send_input(inp)
@@ -255,7 +265,14 @@ class WinInputDriver:
         self.action_log.append(f"mouse_down:{b}")
         inp = INPUT(
             type=INPUT_MOUSE,
-            mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=flag_map[b], time=0, dwExtraInfo=0),
+            mi=MOUSEINPUT(
+                dx=0,
+                dy=0,
+                mouseData=0,
+                dwFlags=flag_map[b],
+                time=0,
+                dwExtraInfo=KIDOU_INJECT_MAGIC,
+            ),
         )
         self._send_input(inp)
 
@@ -274,7 +291,14 @@ class WinInputDriver:
         self.action_log.append(f"mouse_up:{b}")
         inp = INPUT(
             type=INPUT_MOUSE,
-            mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=flag_map[b], time=0, dwExtraInfo=0),
+            mi=MOUSEINPUT(
+                dx=0,
+                dy=0,
+                mouseData=0,
+                dwFlags=flag_map[b],
+                time=0,
+                dwExtraInfo=KIDOU_INJECT_MAGIC,
+            ),
         )
         self._send_input(inp)
 
@@ -316,7 +340,7 @@ class WinInputDriver:
                         mouseData=0,
                         dwFlags=MOUSEEVENTF_MOVE,
                         time=0,
-                        dwExtraInfo=0,
+                        dwExtraInfo=KIDOU_INJECT_MAGIC,
                     ),
                 )
                 self._send_input(inp)
@@ -334,7 +358,7 @@ class WinInputDriver:
                 mouseData=wintypes.DWORD(delta & 0xFFFFFFFF),
                 dwFlags=MOUSEEVENTF_WHEEL,
                 time=0,
-                dwExtraInfo=0,
+                dwExtraInfo=KIDOU_INJECT_MAGIC,
             ),
         )
         self._send_input(inp)
