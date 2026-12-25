@@ -53,7 +53,7 @@ flowchart LR
         OCR["拾取与界面文字 (RapidOCR CPU)"]
         Depth["单目深度避障 (Depth Anything V2 Small)"]
         Ground["UI 语义定位 (UI-TARS 按需触发)"]
-        ACT["Phase 2 扩展: Goal-Conditioned ACT 策略"]
+        ACT["M8-Local 扩展: Goal-Conditioned ACT 策略头"]
         Det --> S1Out["WorldState + 局部 MotionIntent"]
         OCR --> S1Out
         Depth --> S1Out
@@ -66,9 +66,11 @@ flowchart LR
         Servo["ServoController 60Hz (在线平滑覆盖与自标定)"]
         Hook["HumanOverrideHook (dwExtraInfo 注入过滤)"]
         Shield["SafetyShield (F12 急停 / 失焦 / 阵亡保护)"]
+        Rec["EventFlywheelRecorder (事件驱动环形切片录制)"]
         Win["WinInputDriver (SendInput 硬件扫描码)"]
         Servo --> Shield --> Win
         Hook -->|"epoch_id++ 并清空在途指令"| Servo
+        Hook -->|"HUMAN_OVERRIDE 切片"| Rec
     end
 
     Cap -->|"FramePacket"| S1
@@ -157,18 +159,24 @@ sequenceDiagram
 
 ---
 
-## 4. 双轨流式输入机制设计（准流式 → 真流式）
+## 4. 双轨流式输入与数据飞轮前置设计（本地优先验证 → 云端升级）
 
-为了让项目**今天就能跑通，同时未来零重构升级真流式**，S2 通过统一抽象接口支持两条传输轨道：
+为了让项目**在 RTX 4070 Ti (12GB) 上零成本先跑稳第一阶段，同时未来按需无缝升级云端**，系统采用 **“Track A 准流式 + 数据飞轮前置”** 路线（**数据飞轮与 Track B 真流式完全解耦**）：
 
-| 特性 | Track A：REST 准流式（v3.0 默认立即可用） | Track B：原生全双工真流式（v3.1 升级） |
+| 特性 | Track A：REST 准流式（Phase 1 默认） | Track B：原生全双工真流式（M9-Cloud 可选） |
 | :--- | :--- | :--- |
-| **对接接口** | 现有 OpenAI 兼容 API（火山方舟 `Doubao-Seed-Lite` 关 thinking、OpenCode、本地 Ollama） | `Gemini Multimodal Live API` / `OpenAI Realtime API` / `火山引擎 veRTC 实时多模态` |
+| **对接接口** | **本地 `ollama` (`qwen3-vl:4b`，Phase 1 第一验证后端，纯文本 `CompactDSL` 无 Tool Schema)**；跑稳后切火山方舟 `Doubao-Seed-Lite`（关 thinking） | `Gemini Multimodal Live API` / `OpenAI Realtime API` / `火山引擎 veRTC 实时多模态` |
 | **传输协议** | 异步 HTTP 长连接（非阻塞后台 Worker） | WebSocket / WebRTC 持久全双工通道（视频流 + Opus 音频流） |
-| **输入形态** | **变化门控 + 3 帧滚动缩略图 (`320×180`) + 1 帧当前高清图 (`960×540`) + `WorldState` 摘要** | 连续 1~5 FPS 帧增量推流，服务端维持有状态 **Paged KV-Cache** |
-| **前缀/显存优化** | 固定不变的系统提示词与 DSL 定义吃云端 Prefix Cache；静态画面直接跳过不请求 | 增量 Prefill 仅算新帧；历史帧自动降采样 / 周期性文本摘要驱逐 |
-| **过期与打断** | 本地 `epoch_id` + `base_frame_ts` 校验，丢弃已过期在途 HTTP 响应；可用 `Abort` 取消 | 原生支持 Barge-in 与 `<noop>` 主动触发，服务端毫秒级中断旧分支 |
-| **典型端到端延迟** | `0.6 ~ 1.4 s` | `0.25 ~ 0.6 s` |
+| **输入形态** | 本地模式：`640×360` 单帧 + 结构化 `WorldState` 摘要（剥离 `<think>`）；云端模式：**变化门控 + 2 帧滚动缩略图 (`320×180`) + 1 帧当前高清图 (`960×540`) + `WorldState` 摘要** | 连续 1~5 FPS 帧增量推流，服务端维持有状态 **Paged KV-Cache** |
+| **硬件适配性** | **完美适配单卡 4070 Ti (12GB)**；云端模式 0 显存占用 | **不适配单卡 4070 Ti 本地部署**（多帧 KV-Cache + ViT 会挤爆显存，且小尺寸 2B/4B 模型无原生全双工能力），仅作云端可选扩展 |
+| **过期与打断** | 本地 `epoch_id` + `base_frame_ts` 校验，100% 丢弃已过期在途 HTTP 响应 | 原生支持 Barge-in 与 `<noop>` 主动触发 |
+| **典型端到端延迟** | 本地 4B 纯文本 `0.5 ~ 2.0 s` / 云端 `Doubao-Seed-Lite` `0.6 ~ 1.4 s` | `0.25 ~ 0.6 s` |
+
+### 4.1 前置 S1 数据飞轮（跳过真流式，直接提升本地 S1）
+- **M5 前置埋点**：`EventFlywheelRecorder` 平时仅在内存环形缓冲保留最近 5 秒画面与动作，仅在 `HUMAN_OVERRIDE`（人类接管救场，核心 DAgger 样本）、`STUCK_OR_FALL`（卡死/掉崖/复苏弹窗）、`PICKUP_MISS`（靠近未检出或未拾取）、`LOW_CONF_DET`（灰区置信度） 4 类事件触发时异步落盘切片。
+- **M6 飞轮第 1 阶**：难例切片经伪标注后在 4070 Ti 上离线微调 `YOLO11n`（5~10 分钟），导出 FP16 提升特产/掉落物/怪物识别。
+- **M7 飞轮第 2 阶**：用 `STUCK_OR_FALL` 与 `HUMAN_OVERRIDE` 切片校准 `DepthAnything V2 Small` 的 **左/中/右/脚底悬崖 4 扇区**阈值与 `RapidOCR` 原神词典。
+- **M8-Local 飞轮第 3 阶**：累积 30~60 分钟人类接管切片后，关掉游戏离线微调 `10M~30M` Goal-Conditioned ACT 策略头（在线推理仅占 `~0.5~1.0 GB` / `<15ms`）。
 
 ---
 
@@ -178,18 +186,19 @@ sequenceDiagram
 
 | 组件 | 运行设备 | 预计显存 | 目标频率 | 备注 |
 | :--- | :--- | :--- | :--- | :--- |
-| 《原神》`1280×720` 中低画质 30/60fps | GPU | ~2.8 ~ 3.5 GB | 30~60 Hz | 建议锁 60fps（本地纯 S1）或 30fps（开本地 VLM） |
+| 《原神》`1280×720` 中低画质 | GPU | ~2.8 ~ 3.2 GB | 30~60 Hz | 本地开 4B VLM 时建议锁 30fps |
 | Windows DWM 桌面 | GPU | ~0.8 GB | - | 系统常态 |
-| `YOLO11n` / 轻量检测（FP16） | GPU | ~0.4 ~ 0.6 GB | 15 Hz | 掉落物、特产、宝箱、怪物 |
-| `Depth Anything V2 Small`（FP16） | GPU | ~0.4 ~ 0.6 GB | 10~15 Hz | 25M 参数，左/中/右扇区通行深度 |
+| `YOLO11n` / 轻量检测（FP16） | GPU | ~0.4 GB | 15 Hz | 掉落物、特产、宝箱、怪物 |
+| `Depth Anything V2 Small`（FP16） | GPU | ~0.4 ~ 0.5 GB | 10~15 Hz | 25M 参数，左/中/右/脚底悬崖 4 扇区深度 |
 | `RapidOCR`（ONNX） | CPU | 0 GB | 5 Hz 按需 | 专读右侧 `F` 交互项、拾取弹窗、背包数 |
-| *（Phase 2 可选）* `ACT Policy Head` | GPU | ~0.5 ~ 1.0 GB | 10~15 Hz | 冻结轻量骨干 + 10M~50M 策略头，推理 `<15ms` |
-| **S2 大脑（主力云端）** | **云端** | **0 GB** | **0.5~2 Hz** | 火山方舟关思考 / Gemini Live |
-| **主力方案合计** | | **~4.4 ~ 6.5 GB / 12 GB** | | **留有 >5GB 安全余量，零 OOM 风险** |
-| *备选纯本地模式（`Qwen3-VL-4B Q4`）* | GPU | +4.2 GB → **~9.0~10.7 GB** | 0.5~1 Hz | 需压低画质并禁用非必要检测并发 |
+| *（M8-Local 在线推理）* `ACT Policy Head` | GPU | ~0.5 ~ 1.0 GB | 10~15 Hz | 复用轻量特征，推理 `<15ms`（离线微调关游戏执行） |
+| **Phase 1 主验证：本地 `Ollama (qwen3-vl:4b Q4)`** | **GPU** | **~3.8 ~ 4.2 GB** | **0.5~1 Hz** | **`num_ctx: 2048` + `640×360` 单帧纯文本 DSL（无 Tool Schema）** |
+| **本地全栈共存合计（含 4B VLM）** | | **~8.2 ~ 9.1 GB / 12 GB** | | **留有 ~3 GB 缓冲，显存看门狗 `<1.5 GB` 自动降频** |
+| **毕业模式：云端 `Doubao-Seed-Lite`（关思考）** | **云端** | **0 GB** | **0.5~2 Hz** | 仅剩 `~4.4 ~ 5.5 GB / 12 GB`，`>6 GB` 余量 |
 
 ### 5.2 端到端成本估算（对比 v2.0）
-- **Track A 准流式（火山方舟 `Doubao-Seed-Lite` 关思考）**：由于静止帧跳过、历史帧压缩为 `320×180`、输出从 ~120 tokens JSON 压至 ~10 tokens 单行 DSL，单次输出费用降低约 **85%**，单小时高频大世界采集预计 **¥0.3 ~ ¥0.6**（显著低于 v2.0 高频重试）。
+- **Phase 1 验证期（本地 `ollama` `qwen3-vl:4b`）**：**¥0.00 / 小时**（纯电费）。
+- **Track A 毕业期（火山方舟 `Doubao-Seed-Lite` 关思考）**：由于静止帧跳过、历史帧压缩为 `320×180`、输出从 ~120 tokens JSON 压至 ~10 tokens 单行 DSL，单次输出费用降低约 **85%**，单小时高频大世界采集预计 **¥0.3 ~ ¥0.6**（显著低于 v2.0 高频重试）。
 - **Track B 真流式（Live API）**：按音视频时长计费，具体视平台实时定价与 1~2 FPS 帧率控制而定。
 
 ---

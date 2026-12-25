@@ -57,21 +57,24 @@ genshin-kidou/
 │   │   ├── capture_thread.py      # 独占 dxcam/mss 的 CaptureThread + 帧差计算
 │   │   ├── preemption.py          # HumanOverrideHook (WH_MOUSE_LL / WH_KEYBOARD_LL + dwExtraInfo 过滤)
 │   │   ├── servo.py               # ServoController (60Hz Tick, 平滑斜坡滤波, TTL 过期与 epoch 校验)
-│   │   └── combat_stepper.py      # 非阻塞可中断 YAML 配队连招步进器
+│   │   ├── combat_stepper.py      # 非阻塞可中断 YAML 配队连招步进器（跳过阵亡角色）
+│   │   └── event_recorder.py      # [M5 前置] 事件驱动环形切片录制器（DAgger / 难例数据飞轮埋点）
 │   ├── s1/                        # [新增] 10-15Hz 神经感知与局部视觉伺服
 │   │   ├── perception.py          # S1PerceptionThread 调度与优雅降级
+│   │   ├── vram_guard.py          # [M6] RTX 4070 Ti 12GB 显存看门狗
 │   │   ├── ocr.py                 # RapidOCR 封装 (右侧 F 交互列表、拾取弹窗、背包数)
-│   │   ├── depth.py               # Depth Anything V2 Small (L/C/R 三扇区通行深度)
-│   │   ├── detector.py            # YOLO11n / YOLO-World 统一检测接口 (空实现降级)
-│   │   ├── grounding.py           # UI-TARS 语义定位封装 (支持云端火山方舟或本地 2B)
-│   │   ├── visual_servo.py        # 基于检测框/深度/朝向的连续 MotionIntent 生成器
-│   │   └── act_policy.py          # [M9] Goal-Conditioned ACT 策略头推理接口
+│   │   ├── depth.py               # Depth Anything V2 Small (L/C/R/脚底悬崖 4 扇区通行深度)
+│   │   ├── detector.py            # YOLO11n / YOLO-World 统一检测接口 (模板/颜色降级)
+│   │   ├── grounding.py           # UI 语义定位封装 (锚点名/OCR/模板/可选 UI-TARS)
+│   │   ├── visual_servo.py        # 基于检测框/4扇区深度/朝向的连续 MotionIntent 生成器
+│   │   ├── flywheel_tools.py      # [M6] 难例切片伪标注与 Ultralytics YOLO 数据集导出工具
+│   │   └── act_policy.py          # [M8-Local] Goal-Conditioned ACT 策略头推理接口
 │   ├── s2/                        # [新增] 0.5-2Hz 流式语义大脑 (类 Skydive)
 │   │   ├── base.py                # BaseBrainStream Protocol
-│   │   ├── protocol.py            # CompactDSL 数据结构与抗漂移解析器
+│   │   ├── protocol.py            # CompactDSL 数据结构与抗漂移解析器（自动剥离 <think>）
 │   │   ├── memory.py              # 滚动关键帧池 + 周期性文本记忆压缩
-│   │   ├── quasi_stream.py        # Track A: REST 异步准流式 (多帧滑窗 + 变化门控 + 取消丢弃)
-│   │   ├── live_stream.py         # [M8] Track B: Gemini Live / 火山 veRTC 原生全双工适配器
+│   │   ├── quasi_stream.py        # Track A: REST 异步准流式 (本地 Qwen 优先验证 / 云端多帧滑窗)
+│   │   ├── live_stream.py         # [M9-Cloud 可选] Track B: Gemini Live / 火山 veRTC 原生全双工适配器
 │   │   └── knowledge.py           # 只读材料点位坐标查询 + 可选 BetterGI JSON 导入
 │   ├── bridge/                    # [可选] 外部执行器互斥桥接
 │   │   ├── bgi_http_server.py     # 本地任务队列 HTTP 服务 (供 BetterGI JS http.request 拉取)
@@ -294,13 +297,16 @@ s0:
 
 s1:
   enable_ocr: true
-  enable_depth: false      # M6 装完 optional 依赖后开启
-  enable_detector: false   # M6 装完权重后开启
+  enable_depth: false      # M6 装完 optional 依赖后开启（未装自动回退 CV 启发式）
+  enable_detector: false   # M6 装完权重后开启（未装自动回退模板/颜色检测）
+  vram_min_free_gb: 1.5    # 4070 Ti 12GB 共存看门狗：余量低于此值自动降频深度/禁用检测
   grounding_backend: "volcengine_ui_tars"
   grounding_model: "doubao-1-5-ui-tars-250328"
 
 s2:
   transport: "quasi_stream" # quasi_stream | gemini_live | volc_vertc
+  primary_verify_backend: "ollama"  # Phase 1 先以本地 qwen3-vl:4b 验证，稳定后再切 volcengine
+  local_frame_size: [640, 360]      # 本地 4B 纯文本 DSL 单帧尺寸（控 KV-Cache）
   history_frames: 2
   history_size: [320, 180]
   current_size: [960, 540]
@@ -308,6 +314,14 @@ s2:
   max_idle_sec: 3.5
   motion_gate_threshold: 2.0
   compact_every_steps: 12
+
+flywheel:
+  enabled: true
+  output_dir: "logs/flywheel"
+  ring_buffer_sec: 5.0
+  clip_cooldown_sec: 4.0
+  low_conf_min: 0.25
+  low_conf_max: 0.55
 
 bgi_bridge:
   enabled: false
@@ -322,39 +336,43 @@ bgi_bridge:
 
 ---
 
-## 5. 分阶段增量迁移路线（M5 → M9）
+## 5. 分阶段增量迁移路线（M5 → M9-Cloud，数据飞轮前置）
 
-每完成一个 Milestone 必须保证 **`pytest` 全绿（含历史 `test_milestone1~4.py`）** 并暂停验收：
+每完成一个 Milestone 必须保证 **`pytest` 全绿（含历史 `test_milestone1~4.py`）** 并暂停验收。**第一阶段（M5~M7）默认先以本地 `ollama` (`qwen3-vl:4b`，纯文本 `CompactDSL` 无 Tool Schema) 为第一闭环验证后端**，稳定后再切换云端 `doubao-seed-2-1-lite` 验收提速与复杂插话。
 
-### M5（v3.0-alpha）：异步运行时底座 + S0 60Hz 伺服 + 人类物理抢占
+### M5（v3.0-alpha）：异步运行时底座 + S0 60Hz 伺服 + 人类物理抢占 + 飞轮埋点
 - **改动文件**：
-  - 修改 `src/control/win_input.py`（写入 `KIDOU_INJECT_MAGIC`）与 `src/config.py`（新配置段）。
-  - 修复 `src/tasks/world_hunt.py` 第 838~852 行变量名笔误。
-  - 新增 `src/runtime/{types,bus,engine,calibration}.py`、`src/s0/{capture_thread,preemption,servo,combat_stepper}.py`。
-  - 在 `src/main.py` 新增 `calibrate-mouse` 命令（转动测试像素并读取 `minimap.py` 朝向差，自动校准 `yaw_gain_px_per_deg` 写入 `config.local.yaml`）。
-- **验证**：`tests/test_v3_s0_runtime.py` 覆盖 `epoch_id` 过期丢弃、TTL 自动停键、平滑角速度滤波、`dwExtraInfo` 过滤与 `CombatStepper` 随时中断；实机 `calibrate-mouse` 误差 `<5°`。
+  - 修改 `src/control/win_input.py`（写入 `KIDOU_INJECT_MAGIC`）、`src/control/safety.py`（新增 `notify_preempt` 回调）与 `src/config.py`（新配置段）。
+  - 修改 `src/nav/screen_state.py`（新增 `detect_revive_modal` 与 `get_alive_party_slots`）并修复 `src/tasks/world_hunt.py` 第 850~852 行变量名笔误与复苏弹窗保护。
+  - 新增 `src/runtime/{types,bus,engine,calibration}.py`、`src/s0/{capture_thread,preemption,servo,combat_stepper,event_recorder}.py`。
+  - 在 `src/main.py` 新增 `calibrate-mouse` 命令。
+- **验证**：`tests/test_v3_s0_runtime.py` 覆盖 `epoch_id` 过期丢弃、TTL 自动停键、平滑角速度滤波、`dwExtraInfo` 过滤、`CombatStepper` 跳过阵亡角色与随时中断、`EventFlywheelRecorder` 4 类事件切片落盘；实机 `calibrate-mouse` 误差 `<5°`。
 
-### M6（v3.0-beta）：S1 感知与 OCR 拾取闭环
+### M6（v3.0-beta）：S1 感知与 OCR 拾取闭环 + 4 扇区避崖 + 飞轮第 1 阶
 - **改动文件**：
-  - 新增 `src/s1/{perception,ocr,depth,detector,grounding,visual_servo}.py`。
-  - 所有重型模型采用**懒加载 + 缺失优雅降级**（未装 `ultralytics` 或深度权重时仍可运行 OCR + 几何特征）。
-- **验证**：`tests/test_v3_s1_servo.py` 测试模拟检测框伺服收敛、Depth 三扇区避障选边、右侧 `F` 交互项匹配才触发 `F` 拾取；实机确认可精准识别地面目标并更新拾取计数。
+  - 新增 `src/s1/{perception,vram_guard,ocr,depth,detector,grounding,visual_servo,flywheel_tools}.py`。
+  - 所有重型模型采用**懒加载 + 缺失优雅降级**，并通过 `VramWatchdog` 保护 4070 Ti 12GB 显存（余量 `<1.5 GB` 自动降频）。
+  - `flywheel_tools.py` 支持汇总切片、离线伪标注并导出标准 Ultralytics YOLO 数据集，便于在 4070 Ti 上微调 `YOLO11n`。
+- **验证**：`tests/test_v3_s1_servo.py` 测试模拟检测框伺服收敛、4 扇区深度避障与悬崖急刹、右侧 `F` 交互项匹配才触发 `F` 拾取、灰区置信度/拾取失败触发飞轮切片、显存看门狗降频及 YOLO 数据集导出。
 
-### M7（v3.0-rc）：S2 准流式大脑 + 极简 DSL + HUD 实时插话 + 可选 BetterGI Bridge
+### M7（v3.0-rc）：S2 准流式大脑（本地 Qwen 优先）+ 极简 DSL + HUD 实时插话 + BetterGI Bridge + 飞轮第 2 阶
 - **改动文件**：
+  - `src/brain/cost.py` 增加线程安全锁；`src/brain/prompts.py` 新增固定前缀 `STREAM_S2_DSL_PROMPT`。
   - 新增 `src/s2/{base,protocol,memory,quasi_stream,knowledge}.py` 与 `src/bridge/{bgi_http_server,bgi_bridge.js}`。
-  - 在 `src/ui/hud.py` 增加轻量 Barge-in 输入条（向 `bus.user_messages` 投递文本并递增 `epoch_id`），展示 `epoch`、`S1 FPS`、拾取数与 `PREEMPTED` 状态。
-  - 在 `src/main.py` 新增 `agent` 命令（如 `kidou agent --goal "收集 10 朵清心" --hud`）与 `bgi-bridge` 命令。
-- **验证**：`tests/test_v3_s2_stream.py` 验证 DSL 容错解析、记忆摘要压缩、静态帧门控与慢响应丢弃；端到端实机验证“打字插话立即绕开岩石 + OCR 验收拾取数量”。
+  - `quasi_stream.py` 针对本地 `ollama` (`qwen3-vl:4b`) 采用无 Tool Schema 纯文本 `CompactDSL` + `<think>` 剥离 + `640×360` 单帧输入；云端后端使用 2 帧 `320×180` 滑窗 + 1 帧 `960×540` 高清图。
+  - 在 `src/ui/hud.py` 增加轻量 Barge-in 输入条，展示 `epoch`、`S1 FPS`、拾取数、`VRAM` 与 `PREEMPTED` 状态。
+  - 在 `src/main.py` 新增 `agent`（默认 `--backend ollama`）、`bgi-bridge` 与 `flywheel-export` 命令。
+- **验证**：`tests/test_v3_s2_stream.py` 验证 DSL 容错解析（含 `<think>` 剥离与 JSON 回退）、记忆摘要压缩、静态帧门控、慢响应 100% 丢弃、Barge-in 唤醒及 BetterGI HTTP 互斥队列；第一阶段先以本地 `qwen3-vl:4b` 验证闭环，再切 `doubao-seed-2-1-lite` 对比提速。
 
-### M8（v3.1）：原生全双工真流式适配器
+### M8-Local（v3.1）：DAgger 数据飞轮第 3 阶 + 本地 Goal-Conditioned ACT S1（跳过真流式）
+- **改动文件**：
+  - 利用 M5~M7 积累的 `HUMAN_OVERRIDE` / `STUCK_OR_FALL` 切片（补充 10Hz 全模态采样），新增 `src/s1/act_policy.py`：冻结轻量视觉骨干 + `10M~30M` ACT 策略头。
+  - **算力说明**：离线微调在关掉游戏时使用 4070 Ti 满算力；在线推理仅额外占 `~0.5~1.0 GB` 显存、`<15ms`。
+- **架构收益**：**完全不依赖 M9-Cloud 真流式**，直接将本地 4070 Ti 算力投入最影响成功率的 S1 避障与操作闭环。
+
+### M9-Cloud（v3.2 可选）：云端原生全双工真流式适配器
 - **改动文件**：新增 `src/s2/live_stream.py`，实现 `BaseBrainStream`，接入 `Gemini Multimodal Live API` 或火山引擎实时多模态通道，支持 `<noop>` 与语音实时打断。
 - **架构收益**：**S0 和 S1 一行代码都不用改**，仅切换 `config.yaml` 的 `s2.transport`。
-
-### M9（v3.2）：全模态 DAgger 数据飞轮 + 本地 Goal-Conditioned ACT S1
-- **改动文件**：
-  - 重构 `src/nav/recorder.py` 为 10Hz 全模态收集器（录 `Frame + 小地图 + 鼠标 dx/dy + W/A/S/D/Space/Shift/F/E/Q + WorldState + HumanOverride 标记`），输出 HDF5/Parquet。
-  - 新增 `src/s1/act_policy.py`：冻结轻量视觉骨干 + `10M~50M` ACT Policy Head，在 `RTX 4070 Ti` 上用 1~2 小时示教及 DAgger 纠偏片段微调，无缝替代局部规则避障伺服。
 
 ---
 
