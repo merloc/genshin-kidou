@@ -127,6 +127,143 @@ def find_nearest_teleport_to_monster(
     return best_pair[1]
 
 
+def find_world_map_statues(frame_bgr: np.ndarray) -> list[tuple[int, int]]:
+    """Return normalized (0..1000) coordinates of Statue of The Seven icons on the World Map."""
+    if frame_bgr is None or frame_bgr.size == 0:
+        return []
+    h, w = frame_bgr.shape[:2]
+    scale_lin = min(h, w) / 720.0
+    scale_area = scale_lin * scale_lin
+    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+
+    sky = cv2.inRange(hsv, np.array([86, 48, 155]), np.array([110, 175, 255]))
+    k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    sky = cv2.morphologyEx(sky, cv2.MORPH_CLOSE, k3)
+    contours, _ = cv2.findContours(sky, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    statues: list[tuple[int, int]] = []
+    min_area = 110.0 * scale_area
+    max_area = 700.0 * scale_area
+    min_r = 6.5 * scale_lin
+    max_r = 20.0 * scale_lin
+
+    for cnt in contours:
+        area = float(cv2.contourArea(cnt))
+        if area < min_area or area > max_area:
+            continue
+        perim = float(cv2.arcLength(cnt, True))
+        if perim <= 1e-6:
+            continue
+        circ = 4.0 * math.pi * area / (perim * perim)
+        if circ < 0.52:
+            continue
+        (mx, my), r = cv2.minEnclosingCircle(cnt)
+        if r < min_r or r > max_r:
+            continue
+        if mx < w * 0.12 or mx > w * 0.94 or my < h * 0.08 or my > h * 0.92:
+            continue
+
+        inner = np.zeros((h, w), dtype=np.uint8)
+        cv2.circle(inner, (int(round(mx)), int(round(my))), max(3, int(round(r * 0.72))), 255, -1)
+        inner_mask = inner > 0
+        if not np.any(inner_mask):
+            continue
+        med_s = float(np.median(hsv[:, :, 1][inner_mask]))
+        med_v = float(np.median(hsv[:, :, 2][inner_mask]))
+        if not (55.0 <= med_s <= 165.0 and med_v >= 165.0):
+            continue
+
+        outer = np.zeros((h, w), dtype=np.uint8)
+        cv2.circle(outer, (int(round(mx)), int(round(my))), int(round(r + 5.0 * scale_lin)), 255, -1)
+        cv2.circle(
+            outer,
+            (int(round(mx)), int(round(my))),
+            max(1, int(round(r - 1.0 * scale_lin))),
+            0,
+            -1,
+        )
+        ring_hsv = hsv[outer > 0]
+        if ring_hsv.size == 0:
+            continue
+        white_rim = float(np.mean((ring_hsv[:, 1] < 85) & (ring_hsv[:, 2] > 170)))
+        if white_rim < 0.14:
+            continue
+
+        statues.append((int(round((mx / w) * 1000.0)), int(round((my / h) * 1000.0))))
+
+    statues.sort(key=lambda pt: math.hypot(pt[0] - 500, pt[1] - 500))
+    return statues
+
+
+def _has_party_hp_bar(hsv_frame: np.ndarray, y1_ratio: float, y2_ratio: float) -> bool:
+    """Return True iff a crisp horizontal uniform lime-green mini HP bar with dark border exists."""
+    h, w = hsv_frame.shape[:2]
+    ry1, ry2 = int(h * y1_ratio), int(h * y2_ratio)
+    rx1, rx2 = int(w * 0.876), int(w * 0.918)
+    roi = hsv_frame[ry1:ry2, rx1:rx2]
+    if roi.size == 0:
+        return False
+    # Tight Genshin off-field HP bar lime green: H=39..43, S=169..200, V=204..212
+    # Also matches synthetic test BGR (60,210,110) -> HSV (50,182,210) while rejecting grass.
+    gmask = (
+        (roi[:, :, 0] >= 38)
+        & (roi[:, :, 0] <= 50)
+        & (roi[:, :, 1] >= 160)
+        & (roi[:, :, 2] >= 185)
+    )
+    if not np.any(gmask):
+        return False
+
+    min_run = max(10, int(round(16 * (w / 1280.0))))
+    max_thickness = max(4, int(round(10 * (h / 720.0))))
+
+    best_run = 0
+    best_row = -1
+    best_slice: tuple[int, int] | None = None
+    for r_idx, row in enumerate(gmask):
+        cur = 0
+        start = 0
+        for col_idx, val in enumerate(row):
+            if val:
+                if cur == 0:
+                    start = col_idx
+                cur += 1
+                if cur > best_run:
+                    best_run = cur
+                    best_row = r_idx
+                    best_slice = (start, col_idx + 1)
+            else:
+                cur = 0
+
+    if best_run < min_run or best_slice is None or best_row < 0:
+        return False
+
+    c1, c2 = best_slice
+    col_counts = gmask[:, c1:c2].sum(axis=0)
+    med_thickness = float(np.median(col_counts))
+    if med_thickness > max_thickness:
+        return False
+
+    # Real/synthetic HP bars sit inside a dark horizontal UI trough (at least one adjacent row drops >= 45
+    # even when a bright stone wall sits behind the other edge).
+    bar_v = float(np.median(roi[best_row, c1:c2, 2]))
+    fy = ry1 + best_row
+    fx1, fx2 = rx1 + c1, rx1 + c2
+    edge_search = max(4, int(round(6 * (h / 720.0))))
+    below_search = max(6, max_thickness + 3)
+    has_dark_above = False
+    for r in range(max(0, fy - edge_search), fy):
+        if float(np.median(hsv_frame[r, fx1:fx2, 2])) <= bar_v - 45.0:
+            has_dark_above = True
+            break
+    has_dark_below = False
+    for r in range(fy + 1, min(h, fy + below_search + 1)):
+        if float(np.median(hsv_frame[r, fx1:fx2, 2])) <= bar_v - 45.0:
+            has_dark_below = True
+            break
+    return has_dark_above or has_dark_below
+
+
 def count_dead_party_members(frame_bgr: np.ndarray) -> int:
     """Estimate number of dead party members on an overworld frame via right-side mini HP bars."""
     if frame_bgr is None or frame_bgr.size == 0:
@@ -148,26 +285,15 @@ def count_dead_party_members(frame_bgr: np.ndarray) -> int:
     if green_hp <= 0.15:
         return 0
 
-    scale_area = (w / 1280.0) * (h / 720.0)
-    min_green_px = max(12, int(round(40 * scale_area)))
     hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
     bands = [(0.265, 0.295), (0.352, 0.382), (0.438, 0.468), (0.524, 0.554)]
-    alive_off_field = 0
-    for y1, y2 in bands:
-        roi = hsv[int(h * y1) : int(h * y2), int(w * 0.870) : int(w * 0.918)]
-        if roi.size == 0:
-            continue
-        g = int(
-            np.sum(
-                (roi[:, :, 0] >= 32)
-                & (roi[:, :, 0] <= 70)
-                & (roi[:, :, 1] >= 80)
-                & (roi[:, :, 2] >= 120)
-            )
-        )
-        if g >= min_green_px:
-            alive_off_field += 1
-    return max(0, 3 - alive_off_field)
+    alive_off_field = sum(1 for y1, y2 in bands if _has_party_hp_bar(hsv, y1, y2))
+    dead = max(0, 3 - alive_off_field)
+    # While climbing/gliding, Genshin fades the right-side party HUD to ~35% opacity so all
+    # off-field bars temporarily disappear behind the sky/cliff (seen on diag_idle.jpg).
+    if dead >= 2 and is_gliding_or_climbing(frame_bgr):
+        return 0
+    return dead
 
 
 def get_alive_party_slots(frame_bgr: np.ndarray) -> list[int]:
@@ -193,26 +319,12 @@ def get_alive_party_slots(frame_bgr: np.ndarray) -> list[int]:
     if green_hp <= 0.15:
         return [1, 2, 3, 4]
 
-    scale_area = (w / 1280.0) * (h / 720.0)
-    min_green_px = max(12, int(round(40 * scale_area)))
     hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
     bands = [(0.265, 0.295), (0.352, 0.382), (0.438, 0.468), (0.524, 0.554)]
     alive: list[int] = []
     dead_off_field = 0
     for idx, (y1, y2) in enumerate(bands, start=1):
-        roi = hsv[int(h * y1) : int(h * y2), int(w * 0.870) : int(w * 0.918)]
-        if roi.size == 0:
-            alive.append(idx)
-            continue
-        g = int(
-            np.sum(
-                (roi[:, :, 0] >= 32)
-                & (roi[:, :, 0] <= 70)
-                & (roi[:, :, 1] >= 80)
-                & (roi[:, :, 2] >= 120)
-            )
-        )
-        if g >= min_green_px:
+        if _has_party_hp_bar(hsv, y1, y2):
             alive.append(idx)
         else:
             dead_off_field += 1

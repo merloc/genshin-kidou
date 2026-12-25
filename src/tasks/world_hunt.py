@@ -20,7 +20,8 @@ from src.capture.screen import crop_minimap
 from src.config import AppConfig, WorldHuntConfig
 from src.control.safety import EmergencyStopTriggered
 from src.nav.minimap import detect_yellow_tracking_marker, shortest_angle_diff
-from src.s1.ocr import PickupOCR
+from src.nav.statue_revive import revive_party_at_statue
+from src.s1.ocr import DEFAULT_GENSHIN_LEXICON, PickupOCR
 from src.nav.screen_state import (
     annotate_handbook_slots,
     classify_hunt_screen,
@@ -35,6 +36,22 @@ from src.nav.screen_state import (
     match_handbook_monster_template,
 )
 from src.tasks.domain_detectors import frames_are_similar, has_enemy_hp_hint, is_loading_screen
+
+_ELITE_MONSTERS: tuple[str, ...] = (
+    "深渊法师",
+    "遗迹守卫",
+    "遗迹猎者",
+    "遗迹重机",
+    "丘丘暴徒",
+    "丘丘王",
+    "深海龙蜥",
+    "幼岩龙蜥",
+    "岩龙蜥",
+    "黑蛇骑士",
+    "兽境猎犬",
+    "圣骸兽",
+    "愚人众",
+)
 
 _HANDBOOK_TOOLS = [
     t for t in WORLD_HUNT_TOOLS if t["function"]["name"] in ("click_ui", "press_key")
@@ -116,6 +133,7 @@ class WorldHuntTask:
         brain_client: Any,
         combat_profile: str | None = None,
         auto_combat_on_encounter: bool = True,
+        auto_revive: bool = True,
         enable_fast_path: bool = True,
         fallback_fullscreen: bool = False,
         loading_wait_sec: float = 1.5,
@@ -132,6 +150,7 @@ class WorldHuntTask:
         self.brain_client = brain_client
         self.combat_profile = combat_profile or app_config.combat.default_profile
         self.auto_combat_on_encounter = auto_combat_on_encounter
+        self.auto_revive = auto_revive
         self.enable_fast_path = enable_fast_path
         self.fallback_fullscreen = fallback_fullscreen
         self.loading_wait_sec = loading_wait_sec
@@ -195,13 +214,19 @@ class WorldHuntTask:
                         toasts = self._ocr.read_pickup_toasts(frame)
                         hit_any = False
                         for it in interacts:
-                            if it not in seen_items and it not in ("F", "调查", "七天神像"):
-                                seen_items.append(it)
-                                hit_any = True
+                            if it in seen_items or it in ("F", "调查", "七天神像"):
+                                continue
+                            if len(it) < 2 and it not in DEFAULT_GENSHIN_LEXICON:
+                                continue
+                            seen_items.append(it)
+                            hit_any = True
                         for ts in toasts:
-                            if ts not in seen_toasts:
-                                seen_toasts.append(ts)
-                                hit_any = True
+                            if ts in seen_toasts:
+                                continue
+                            if len(ts) < 2 and ts not in DEFAULT_GENSHIN_LEXICON:
+                                continue
+                            seen_toasts.append(ts)
+                            hit_any = True
                         if hit_any and not saved_loot_img and self.hunt_config.save_debug_frames:
                             cv2.imwrite(
                                 str(self.log_dir / f"loot_camp_{camp_idx}.jpg"),
@@ -331,6 +356,9 @@ class WorldHuntTask:
         template_clicked = False
         initial_dead: int | None = None
         last_nav_unclear = False
+        revive_attempts = 0
+        handbook_filter_applied = False
+        hb_fast_scrolls = 0
 
         try:
             while (
@@ -371,10 +399,14 @@ class WorldHuntTask:
                 screen = classify_hunt_screen(img_bgr) if self.enable_fast_path else "unknown"
 
                 # ---------------- Hybrid Zero-Token Fast Paths ----------------
+                if screen != "handbook":
+                    handbook_filter_applied = False
+                    hb_fast_scrolls = 0
                 if self.enable_fast_path and not pending_unstuck_vlm:
                     fast_action = ""
                     fast_result = ""
                     fast_settle = 0.0
+                    loot_hits: list[str] = []
 
                     if screen == "paimon_menu":
                         fast_action = "fast_close_paimon"
@@ -460,36 +492,89 @@ class WorldHuntTask:
                                 )
                                 fast_settle = 0.55
                             else:
-                                template_clicked = False
-                                hb_slots = detect_handbook_monster_slots(img_bgr)
-                                untried = [
-                                    i for i in range(1, len(hb_slots) + 1) if i not in tried_slots
+                                is_real_hb = False
+                                hh, ww = img_bgr.shape[:2]
+                                x_btn = img_bgr[
+                                    int(hh * 0.21) : int(hh * 0.26),
+                                    int(ww * 0.852) : int(ww * 0.888),
                                 ]
-                                if not untried:
+                                if x_btn.size > 0:
+                                    xhsv = cv2.cvtColor(x_btn, cv2.COLOR_BGR2HSV)
+                                    xh, xs, xv = (
+                                        float(xhsv[:, :, 0].mean()),
+                                        float(xhsv[:, :, 1].mean()),
+                                        float(xhsv[:, :, 2].mean()),
+                                    )
+                                    is_real_hb = (
+                                        80.0 <= xh <= 112.0
+                                        and 45.0 <= xs <= 130.0
+                                        and 65.0 <= xv <= 145.0
+                                    )
+                                if (
+                                    is_real_hb
+                                    and not handbook_filter_applied
+                                    and any(k in target_name for k in _ELITE_MONSTERS)
+                                ):
+                                    self.primitives.click_ui(290, 189, button="left")
+                                    self._settle(safety, 0.35)
+                                    self.primitives.click_ui(270, 338, button="left")
+                                    handbook_filter_applied = True
+                                    hb_fast_scrolls = 0
+                                    tried_slots.clear()
+                                    last_slot_norm = None
+                                    template_clicked = False
+                                    fast_action = "fast_hb_filter_elite"
+                                    fast_result = f"title='{title_text}' ({ocr_lat:.2f}s) -> filtered 精英"
+                                    fast_settle = 0.60
+                                elif cached_template is not None and hb_fast_scrolls < 14:
                                     rect = self.primitives._get_rect()
                                     if rect is not None:
                                         sx, sy = rect.norm_to_screen(355, 500)
                                         self.primitives.driver.move_mouse_abs(sx, sy)
                                         safety.sleep(0.08)
-                                    for _ in range(6):
+                                    for _ in range(8):
                                         self.primitives.driver.scroll(-120)
-                                        safety.sleep(0.04)
+                                        safety.sleep(0.03)
+                                    hb_fast_scrolls += 1
                                     tried_slots.clear()
                                     last_slot_norm = None
-                                    fast_action = "fast_hb_scroll_down"
-                                    fast_result = f"title='{title_text}' ({ocr_lat:.2f}s) -> scrolled down"
-                                    fast_settle = 0.65
-                                else:
-                                    slot_id = untried[0]
-                                    nx, ny = hb_slots[slot_id - 1]
-                                    tried_slots.add(slot_id)
-                                    last_slot_norm = (nx, ny)
-                                    fast_action = "fast_hb_probe_slot"
+                                    template_clicked = False
+                                    fast_action = "fast_hb_fast_scroll"
                                     fast_result = (
-                                        f"title='{title_text}' ({ocr_lat:.2f}s) probe #{slot_id} -> "
-                                        + self.primitives.click_ui(nx, ny, button="left")
+                                        f"title='{title_text}' ({ocr_lat:.2f}s) -> fast scroll #{hb_fast_scrolls}"
                                     )
                                     fast_settle = 0.55
+                                else:
+                                    template_clicked = False
+                                    hb_slots = detect_handbook_monster_slots(img_bgr)
+                                    untried = [
+                                        i for i in range(1, len(hb_slots) + 1) if i not in tried_slots
+                                    ]
+                                    if not untried:
+                                        rect = self.primitives._get_rect()
+                                        if rect is not None:
+                                            sx, sy = rect.norm_to_screen(355, 500)
+                                            self.primitives.driver.move_mouse_abs(sx, sy)
+                                            safety.sleep(0.08)
+                                        for _ in range(6):
+                                            self.primitives.driver.scroll(-120)
+                                            safety.sleep(0.04)
+                                        tried_slots.clear()
+                                        last_slot_norm = None
+                                        fast_action = "fast_hb_scroll_down"
+                                        fast_result = f"title='{title_text}' ({ocr_lat:.2f}s) -> scrolled down"
+                                        fast_settle = 0.65
+                                    else:
+                                        slot_id = untried[0]
+                                        nx, ny = hb_slots[slot_id - 1]
+                                        tried_slots.add(slot_id)
+                                        last_slot_norm = (nx, ny)
+                                        fast_action = "fast_hb_probe_slot"
+                                        fast_result = (
+                                            f"title='{title_text}' ({ocr_lat:.2f}s) probe #{slot_id} -> "
+                                            + self.primitives.click_ui(nx, ny, button="left")
+                                        )
+                                        fast_settle = 0.55
 
                     elif screen == "world_map":
                         tp = find_nearest_teleport_to_monster(
@@ -527,13 +612,47 @@ class WorldHuntTask:
                         dead_now = count_dead_party_members(img_bgr)
                         if initial_dead is None:
                             initial_dead = dead_now
-                        if dead_now >= 2:
+                        if dead_now >= 1 and not getattr(self.primitives.driver, "dry_run", False):
+                            # Debounce 1-frame occlusion / Statue glow / hit-flash before opening map.
+                            safety.sleep(0.35)
+                            confirm_img = self.capturer.capture_game(
+                                fallback_fullscreen=self.fallback_fullscreen
+                            ).target_bgr
+                            dead_now = min(dead_now, count_dead_party_members(confirm_img))
+                        if dead_now >= 1 and self.auto_revive and revive_attempts < 3:
+                            if last_teleport_norm is not None:
+                                failed_waypoints.append(last_teleport_norm)
+                                last_teleport_norm = None
+                            revive_attempts += 1
+                            rev_res = revive_party_at_statue(
+                                self.capturer,
+                                self.primitives,
+                                ocr=self._ocr,
+                                fallback_fullscreen=self.fallback_fullscreen,
+                                on_event=self._emit,
+                            )
+                            fast_action = "fast_auto_revive_statue"
+                            fast_result = f"attempt={revive_attempts} ok={rev_res.success} ({rev_res.note})"
+                            if rev_res.success:
+                                initial_dead = 0
+                                last_nav_unclear = False
+                                fast_settle = 0.6
+                            elif dead_now >= 2:
+                                stop_reason = (
+                                    f"安全保护触发：检测到队伍 {dead_now} 名角色阵亡且神像复活失败，已自动中止"
+                                )
+                                self._emit(stop_reason)
+                                break
+                            else:
+                                initial_dead = dead_now
+                                fast_settle = 0.6
+                        elif dead_now >= 2:
                             stop_reason = (
                                 f"安全保护触发：检测到队伍 {dead_now} 名角色阵亡，已自动中止以防团灭"
                             )
                             self._emit(stop_reason)
                             break
-                        if dead_now > initial_dead:
+                        elif dead_now > initial_dead:
                             initial_dead = dead_now
                             if last_teleport_norm is not None:
                                 failed_waypoints.append(last_teleport_norm)
@@ -549,7 +668,10 @@ class WorldHuntTask:
                         if not fast_action and enemy_hint:
                             dur = max(14.0, self.app_config.combat.default_duration_sec)
                             cres = self.combat_runner.run_loop(self.combat_profile, duration_sec=dur)
-                            collect_msg, _loot1 = self._collect_and_verify_drops(4.5, camp_idx=camps_cleared + 1)
+                            collect_msg, loot_wave = self._collect_and_verify_drops(
+                                4.5, camp_idx=camps_cleared + 1
+                            )
+                            loot_hits.extend(x for x in loot_wave if x not in loot_hits)
                             combat_runs += 1
                             combat_total_sec += dur
                             fast_action = "fast_combat"
@@ -559,21 +681,42 @@ class WorldHuntTask:
                             post_img = self.capturer.capture_game(
                                 fallback_fullscreen=self.fallback_fullscreen
                             ).target_bgr
-                            if has_enemy_hp_hint(post_img):
+                            died_mid_combat = False
+                            for wave_idx in range(2, 4):
+                                if detect_revive_modal(post_img):
+                                    self.primitives.press_key("esc", count=1)
+                                    died_mid_combat = True
+                                    fast_result += " | 战斗中检测到复苏弹窗，已关闭准备复活"
+                                    break
+                                if count_dead_party_members(post_img) > (initial_dead or 0):
+                                    died_mid_combat = True
+                                    fast_result += " | 战斗中检测到新阵亡，中断追击准备复活"
+                                    break
+                                if not has_enemy_hp_hint(post_img):
+                                    break
                                 extra_dur = 12.0
-                                cres2 = self.combat_runner.run_loop(
+                                cres_extra = self.combat_runner.run_loop(
                                     self.combat_profile, duration_sec=extra_dur
                                 )
-                                collect_msg2, _loot2 = self._collect_and_verify_drops(4.5, camp_idx=camps_cleared + 1)
+                                collect_msg_extra, loot_extra = self._collect_and_verify_drops(
+                                    4.5, camp_idx=camps_cleared + 1
+                                )
+                                loot_hits.extend(x for x in loot_extra if x not in loot_hits)
                                 combat_runs += 1
                                 combat_total_sec += extra_dur
-                                fast_result += f" -> combat#2 ({cres2.elapsed_sec:.1f}s) -> {collect_msg2}"
+                                fast_result += (
+                                    f" -> combat#{wave_idx} ({cres_extra.elapsed_sec:.1f}s) -> {collect_msg_extra}"
+                                )
                                 post_img = self.capturer.capture_game(
                                     fallback_fullscreen=self.fallback_fullscreen
                                 ).target_bgr
                             post_mm = crop_minimap(post_img, self.app_config.game.minimap_roi)
                             post_marker = detect_yellow_tracking_marker(post_mm)
-                            if not has_enemy_hp_hint(post_img) and _marker_shifted(marker, post_marker):
+                            if (
+                                not died_mid_combat
+                                and not has_enemy_hp_hint(post_img)
+                                and _marker_shifted(marker, post_marker)
+                            ):
                                 camps_cleared += 1
                                 steps_in_current_camp = 0
                                 consecutive_stucks = 0
@@ -610,20 +753,48 @@ class WorldHuntTask:
                                         fallback_fullscreen=self.fallback_fullscreen
                                     ).target_bgr
                                 )
-                                initial_dead = max(initial_dead or 0, post_d)
-                                if initial_dead >= 2:
-                                    stop_reason = (
-                                        f"安全保护触发：检测到队伍 {initial_dead} 名角色阵亡，已自动中止以防团灭"
-                                    )
-                                    self._emit(stop_reason)
-                                    break
                                 if last_teleport_norm is not None:
                                     failed_waypoints.append(last_teleport_norm)
-                                fast_action = "fast_abort_deadly_waypoint"
-                                fast_result += " -> 拉黑当前锚点并按 M 换平地营地: " + self.primitives.press_key(
-                                    "m", count=1
-                                )
-                                fast_settle = 1.15
+                                    last_teleport_norm = None
+                                if self.auto_revive and revive_attempts < 3:
+                                    revive_attempts += 1
+                                    rev_res = revive_party_at_statue(
+                                        self.capturer,
+                                        self.primitives,
+                                        ocr=self._ocr,
+                                        fallback_fullscreen=self.fallback_fullscreen,
+                                        on_event=self._emit,
+                                    )
+                                    fast_action = "fast_auto_revive_statue"
+                                    fast_result += (
+                                        f" -> 神像复活 attempt={revive_attempts} ok={rev_res.success} ({rev_res.note})"
+                                    )
+                                    if rev_res.success:
+                                        initial_dead = 0
+                                        last_nav_unclear = False
+                                        fast_settle = 0.6
+                                    elif post_d >= 2:
+                                        stop_reason = (
+                                            f"安全保护触发：检测到队伍 {post_d} 名角色阵亡且神像复活失败，已自动中止"
+                                        )
+                                        self._emit(stop_reason)
+                                        break
+                                    else:
+                                        initial_dead = max(initial_dead or 0, post_d)
+                                        fast_settle = 0.6
+                                else:
+                                    initial_dead = max(initial_dead or 0, post_d)
+                                    if initial_dead >= 2:
+                                        stop_reason = (
+                                            f"安全保护触发：检测到队伍 {initial_dead} 名角色阵亡，已自动中止以防团灭"
+                                        )
+                                        self._emit(stop_reason)
+                                        break
+                                    fast_action = "fast_abort_deadly_waypoint"
+                                    fast_result += " -> 拉黑当前锚点并按 M 换平地营地: " + self.primitives.press_key(
+                                        "m", count=1
+                                    )
+                                    fast_settle = 1.15
                             elif nav_res.status in ("enemy_encountered", "arrived") or (
                                 nav_res.status in ("marker_lost", "timeout")
                                 and nav_res.last_marker_dist is not None
@@ -637,7 +808,10 @@ class WorldHuntTask:
                                 cres = self.combat_runner.run_loop(
                                     self.combat_profile, duration_sec=dur
                                 )
-                                collect_msg, _loot3 = self._collect_and_verify_drops(4.5, camp_idx=camps_cleared + 1)
+                                collect_msg, loot_wave = self._collect_and_verify_drops(
+                                    4.5, camp_idx=camps_cleared + 1
+                                )
+                                loot_hits.extend(x for x in loot_wave if x not in loot_hits)
                                 combat_runs += 1
                                 combat_total_sec += dur
                                 fast_result += (
@@ -647,25 +821,40 @@ class WorldHuntTask:
                                 post_img = self.capturer.capture_game(
                                     fallback_fullscreen=self.fallback_fullscreen
                                 ).target_bgr
-                                if has_enemy_hp_hint(post_img):
+                                died_mid_combat = False
+                                for wave_idx in range(2, 4):
+                                    if detect_revive_modal(post_img):
+                                        self.primitives.press_key("esc", count=1)
+                                        died_mid_combat = True
+                                        fast_result += " | 检测到复苏弹窗，已按 ESC 关闭且不计入清理"
+                                        break
+                                    if count_dead_party_members(post_img) > (initial_dead or 0):
+                                        died_mid_combat = True
+                                        fast_result += " | 战斗中检测到新阵亡，中断追击准备复活"
+                                        break
+                                    if not has_enemy_hp_hint(post_img):
+                                        break
                                     extra_dur = 12.0
-                                    cres2 = self.combat_runner.run_loop(
+                                    cres_extra = self.combat_runner.run_loop(
                                         self.combat_profile, duration_sec=extra_dur
                                     )
-                                    collect_msg2, _loot4 = self._collect_and_verify_drops(4.5, camp_idx=camps_cleared + 1)
+                                    collect_msg_extra, loot_extra = self._collect_and_verify_drops(
+                                        4.5, camp_idx=camps_cleared + 1
+                                    )
+                                    loot_hits.extend(x for x in loot_extra if x not in loot_hits)
                                     combat_runs += 1
                                     combat_total_sec += extra_dur
                                     fast_result += (
-                                        f" -> combat#2 ({cres2.elapsed_sec:.1f}s) -> {collect_msg2}"
+                                        f" -> combat#{wave_idx} ({cres_extra.elapsed_sec:.1f}s) -> {collect_msg_extra}"
                                     )
                                     post_img = self.capturer.capture_game(
                                         fallback_fullscreen=self.fallback_fullscreen
                                     ).target_bgr
                                 post_mm = crop_minimap(post_img, self.app_config.game.minimap_roi)
                                 post_marker = detect_yellow_tracking_marker(post_mm)
-                                if detect_revive_modal(post_img):
-                                    self.primitives.press_key("esc", count=1)
-                                    fast_result += " | 检测到复苏弹窗，已按 ESC 关闭且不计入清理"
+                                if died_mid_combat or detect_revive_modal(post_img):
+                                    if detect_revive_modal(post_img):
+                                        self.primitives.press_key("esc", count=1)
                                     last_nav_unclear = True
                                     shifted = False
                                 else:
@@ -688,7 +877,7 @@ class WorldHuntTask:
                                         post_marker2 = detect_yellow_tracking_marker(post_mm2)
                                         shifted = _marker_shifted(marker, post_marker2)
                                         post_img = post_img2
-                                if not has_enemy_hp_hint(post_img) and shifted:
+                                if not died_mid_combat and not has_enemy_hp_hint(post_img) and shifted:
                                     camps_cleared += 1
                                     steps_in_current_camp = 0
                                     consecutive_stucks = 0
@@ -755,6 +944,7 @@ class WorldHuntTask:
                                 "result": fast_result,
                                 "has_marker": has_marker,
                                 "enemy_hint": enemy_hint,
+                                "loot_hits": loot_hits,
                                 "cost_cny": 0.0,
                                 "latency_sec": 0.0,
                             },

@@ -66,6 +66,7 @@ class TrackingNavigator:
 
         prev_mm = None
         stuck_strikes = 0
+        dead_strikes = 0
         missing_marker_strikes = 0
         oculus_seen = False
         steps_taken = 0
@@ -82,18 +83,23 @@ class TrackingNavigator:
 
             dead_now = count_dead_party_members(img)
             if dead_now > initial_dead_count:
-                elapsed = time.perf_counter() - t0
-                note = f"检测到队伍阵亡 ({dead_now} 人)，立刻中止当前路线"
-                self._emit(note)
-                return TrackingResult(
-                    status="party_member_died",
-                    elapsed_sec=elapsed,
-                    steps_taken=steps_taken,
-                    last_marker_dist=last_dist,
-                    oculus_detected=oculus_seen,
-                    enemy_detected=False,
-                    note=note,
-                )
+                dead_strikes += 1
+                if dead_strikes >= 2:
+                    elapsed = time.perf_counter() - t0
+                    note = f"检测到队伍阵亡 ({dead_now} 人)，立刻中止当前路线"
+                    self._emit(note)
+                    return TrackingResult(
+                        status="party_member_died",
+                        elapsed_sec=elapsed,
+                        steps_taken=steps_taken,
+                        last_marker_dist=last_dist,
+                        oculus_detected=oculus_seen,
+                        enemy_detected=False,
+                        note=note,
+                    )
+                safety.sleep(0.25)
+                continue
+            dead_strikes = 0
 
             gliding = is_gliding_or_climbing(img)
 

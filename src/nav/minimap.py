@@ -126,7 +126,19 @@ def estimate_camera_cone_angles(minimaps_bgr: list[np.ndarray]) -> list[float | 
     return out
 
 
-def detect_monster_badge_marker(minimap_bgr: np.ndarray) -> MarkerDetection | None:
+def _is_excluded_minimap_corner(mx: float, my: float, w: int, h: int) -> bool:
+    """Exclude top-left Paimon icon and bottom-left quest scroll overlaps on the minimap crop."""
+    if mx < 0.27 * w and my < 0.34 * h:
+        return True
+    if mx < 0.24 * w and my > 0.72 * h:
+        return True
+    return False
+
+
+def detect_monster_badge_marker(
+    minimap_bgr: np.ndarray,
+    allow_fallback: bool = True,
+) -> MarkerDetection | None:
     """Detect Genshin's white-rimmed, dark-navy circular monster tracking badge on the minimap.
 
     Handles both normal circular badges and badges bearing the white elevation arrow (▲/▼).
@@ -189,7 +201,7 @@ def detect_monster_badge_marker(minimap_bgr: np.ndarray) -> MarkerDetection | No
                 area=area,
             )
 
-    if best_det is not None:
+    if best_det is not None or not allow_fallback:
         return best_det
 
     # Pass 2: fallback white-ring contour detector (handles synthetic/non-navy badges)
@@ -200,9 +212,9 @@ def detect_monster_badge_marker(minimap_bgr: np.ndarray) -> MarkerDetection | No
     contours, _ = cv2.findContours(masked, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
     min_area = 160.0 * scale_area
-    max_area = 1500.0 * scale_area
+    max_area = 520.0 * scale_area
     min_r = 7.5 * scale_lin
-    max_r = 20.0 * scale_lin
+    max_r = 15.0 * scale_lin
 
     for cnt in contours:
         area = float(cv2.contourArea(cnt))
@@ -216,6 +228,8 @@ def detect_monster_badge_marker(minimap_bgr: np.ndarray) -> MarkerDetection | No
             continue
         (mx, my), r = cv2.minEnclosingCircle(cnt)
         if r < min_r or r > max_r:
+            continue
+        if _is_excluded_minimap_corner(float(mx), float(my), w, h):
             continue
 
         inner = np.zeros((h, w), dtype=np.uint8)
@@ -244,13 +258,19 @@ def detect_monster_badge_marker(minimap_bgr: np.ndarray) -> MarkerDetection | No
 
 
 def detect_yellow_tracking_marker(minimap_bgr: np.ndarray) -> MarkerDetection | None:
-    """Detect the golden-yellow tracking marker, falling back to circular monster portrait badge."""
+    """Detect monster tracking badge (priority 1) or golden-yellow tracking marker (priority 2)."""
     if minimap_bgr is None or minimap_bgr.size == 0:
         return None
+    # Priority 1: high-confidence dark-navy monster badge with white rim (real Genshin UI)
+    badge = detect_monster_badge_marker(minimap_bgr, allow_fallback=False)
+    if badge is not None:
+        return badge
+
     h, w = minimap_bgr.shape[:2]
     cx = (w - 1) / 2.0
     cy = (h - 1) / 2.0
     r_half = 0.5 * min(h, w)
+    scale_area = (min(h, w) / 166.0) ** 2
 
     ring_mask = _radial_mask(h, w, 0.13, 0.99)
     hsv = cv2.cvtColor(minimap_bgr, cv2.COLOR_BGR2HSV)
@@ -261,7 +281,7 @@ def detect_yellow_tracking_marker(minimap_bgr: np.ndarray) -> MarkerDetection | 
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
 
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    max_area = 0.14 * (math.pi * r_half * r_half)
+    max_area = min(380.0 * scale_area, 0.14 * (math.pi * r_half * r_half))
 
     best_score = -1.0
     best_det: MarkerDetection | None = None
@@ -270,11 +290,17 @@ def detect_yellow_tracking_marker(minimap_bgr: np.ndarray) -> MarkerDetection | 
         area = float(cv2.contourArea(cnt))
         if area < 10.0 or area > max_area:
             continue
+        _bx, _by, bw, bh = cv2.boundingRect(cnt)
+        aspect = bw / max(1.0, float(bh))
+        if aspect < 0.40 or aspect > 2.50:
+            continue
         moments = cv2.moments(cnt)
         if moments["m00"] <= 1e-6:
             continue
         mx = float(moments["m10"] / moments["m00"])
         my = float(moments["m01"] / moments["m00"])
+        if _is_excluded_minimap_corner(mx, my, w, h):
+            continue
 
         cnt_mask = np.zeros((h, w), dtype=np.uint8)
         cv2.drawContours(cnt_mask, [cnt], -1, 255, -1)
@@ -295,7 +321,7 @@ def detect_yellow_tracking_marker(minimap_bgr: np.ndarray) -> MarkerDetection | 
 
     if best_det is not None:
         return best_det
-    return detect_monster_badge_marker(minimap_bgr)
+    return detect_monster_badge_marker(minimap_bgr, allow_fallback=True)
 
 
 def detect_oculus_star(minimap_bgr: np.ndarray) -> MarkerDetection | None:

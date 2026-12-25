@@ -31,17 +31,20 @@ from src.nav.screen_state import (
     detect_handbook_monster_slots,
     find_nearest_teleport_to_monster,
     find_world_map_monsters,
+    find_world_map_statues,
     find_world_map_waypoints,
     is_gliding_or_climbing,
     is_handbook_hunt_tab_active,
     is_handbook_stop_tracking_button,
     match_handbook_monster_template,
 )
+from src.nav.statue_revive import ReviveResult, revive_party_at_statue
 from src.nav.tracker import TrackingNavigator, TrackingResult
 
 __all__ = [
     "MarkerDetection",
     "MaterialRoute",
+    "ReviveResult",
     "RouteRecorder",
     "RouteReplayResult",
     "RouteReplayer",
@@ -62,6 +65,7 @@ __all__ = [
     "events_to_waypoints",
     "find_nearest_teleport_to_monster",
     "find_world_map_monsters",
+    "find_world_map_statues",
     "find_world_map_waypoints",
     "is_gliding_or_climbing",
     "is_handbook_hunt_tab_active",
@@ -70,6 +74,7 @@ __all__ = [
     "list_routes",
     "load_route",
     "minimap_displacement_score",
+    "revive_party_at_statue",
     "save_route",
     "shortest_angle_diff",
     "vector_to_bearing_deg",
