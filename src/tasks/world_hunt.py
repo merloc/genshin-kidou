@@ -20,6 +20,7 @@ from src.capture.screen import crop_minimap
 from src.config import AppConfig, WorldHuntConfig
 from src.control.safety import EmergencyStopTriggered
 from src.nav.minimap import detect_yellow_tracking_marker, shortest_angle_diff
+from src.s1.ocr import PickupOCR
 from src.nav.screen_state import (
     annotate_handbook_slots,
     classify_hunt_screen,
@@ -136,6 +137,7 @@ class WorldHuntTask:
         self.loading_wait_sec = loading_wait_sec
         self.post_action_settle_sec = post_action_settle_sec
         self._on_event = on_event
+        self._ocr = PickupOCR(enabled=True)
 
         if log_dir is None:
             ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -154,6 +156,83 @@ class WorldHuntTask:
     def _append_trace(self, trace_path: Path, record: dict[str, Any]) -> None:
         with trace_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    def _collect_and_verify_drops(
+        self,
+        seconds: float = 4.5,
+        camp_idx: int = 0,
+    ) -> tuple[str, list[str]]:
+        """Sweep nearby drops pressing F while sampling CPU PickupOCR to confirm loot."""
+        if getattr(self.primitives.driver, "dry_run", False):
+            msg = self.primitives.scan_and_collect_nearby(seconds)
+            return msg, []
+
+        import time as _time
+
+        dur = max(0.8, min(15.0, float(seconds)))
+        deadline = _time.perf_counter() + dur
+        next_sweep = _time.perf_counter() + 0.55
+        next_ocr = _time.perf_counter() + 0.15
+        f_presses = 0
+        sweeps = 0
+        seen_items: list[str] = []
+        seen_toasts: list[str] = []
+        saved_loot_img = False
+        safety = self.primitives.driver.safety
+
+        try:
+            while True:
+                safety.check_or_raise()
+                now = _time.perf_counter()
+                if now >= deadline:
+                    break
+                if now >= next_ocr:
+                    try:
+                        frame = self.capturer.capture_game(
+                            fallback_fullscreen=self.fallback_fullscreen
+                        ).target_bgr
+                        interacts = self._ocr.read_interact_items(frame)
+                        toasts = self._ocr.read_pickup_toasts(frame)
+                        hit_any = False
+                        for it in interacts:
+                            if it not in seen_items and it not in ("F", "调查", "七天神像"):
+                                seen_items.append(it)
+                                hit_any = True
+                        for ts in toasts:
+                            if ts not in seen_toasts:
+                                seen_toasts.append(ts)
+                                hit_any = True
+                        if hit_any and not saved_loot_img and self.hunt_config.save_debug_frames:
+                            cv2.imwrite(
+                                str(self.log_dir / f"loot_camp_{camp_idx}.jpg"),
+                                frame,
+                            )
+                            saved_loot_img = True
+                    except Exception:
+                        pass
+                    next_ocr = _time.perf_counter() + 0.55
+
+                self.primitives.driver.press_key("f", hold_sec=0.04)
+                f_presses += 1
+                if now >= next_sweep:
+                    self.primitives.turn_camera(40.0, 0.0)
+                    self.primitives.driver.key_down("w")
+                    try:
+                        safety.sleep(min(0.18, max(0.0, deadline - _time.perf_counter())))
+                    finally:
+                        self.primitives.driver.key_up("w", bypass_stop_check=True)
+                    sweeps += 1
+                    next_sweep = _time.perf_counter() + 0.65
+                safety.sleep(min(0.12, max(0.0, deadline - _time.perf_counter())))
+        finally:
+            self.primitives.driver.key_up("w", bypass_stop_check=True)
+
+        loot_hits = seen_toasts + [x for x in seen_items if x not in seen_toasts]
+        summary = (
+            f"loot_sweep {dur:.1f}s (f={f_presses}, sweeps={sweeps}, "
+            f"ocr_items={seen_items}, ocr_toasts={seen_toasts})"
+        )
+        return summary, loot_hits
 
     def _build_instruction(
         self,
@@ -323,10 +402,9 @@ class WorldHuntTask:
                                 float(xhsv[:, :, 2].mean()),
                             )
                             if 80.0 <= xh <= 112.0 and 45.0 <= xs <= 130.0 and 65.0 <= xv <= 145.0:
-                                result_text += " -> switch_hunt_tab: " + self.primitives.click_ui(
-                                    150, 495, button="left"
-                                )
-                                settle_after = 0.85
+                                fast_action = "fast_switch_hunt_tab"
+                                fast_result = self.primitives.click_ui(150, 495, button="left")
+                                fast_settle = 0.85
 
                     elif screen == "handbook" and hasattr(self.brain_client, "read_text_from_crop"):
                         title_crop = crop_handbook_title(img_bgr)
@@ -392,9 +470,10 @@ class WorldHuntTask:
                                     if rect is not None:
                                         sx, sy = rect.norm_to_screen(355, 500)
                                         self.primitives.driver.move_mouse_abs(sx, sy)
-                                    self.primitives.driver.scroll(-480)
-                                    safety.sleep(0.15)
-                                    self.primitives.driver.scroll(-480)
+                                        safety.sleep(0.08)
+                                    for _ in range(6):
+                                        self.primitives.driver.scroll(-120)
+                                        safety.sleep(0.04)
                                     tried_slots.clear()
                                     last_slot_norm = None
                                     fast_action = "fast_hb_scroll_down"
@@ -470,7 +549,7 @@ class WorldHuntTask:
                         if not fast_action and enemy_hint:
                             dur = max(14.0, self.app_config.combat.default_duration_sec)
                             cres = self.combat_runner.run_loop(self.combat_profile, duration_sec=dur)
-                            collect_msg = self.primitives.scan_and_collect_nearby(3.5)
+                            collect_msg, _loot1 = self._collect_and_verify_drops(4.5, camp_idx=camps_cleared + 1)
                             combat_runs += 1
                             combat_total_sec += dur
                             fast_action = "fast_combat"
@@ -485,7 +564,7 @@ class WorldHuntTask:
                                 cres2 = self.combat_runner.run_loop(
                                     self.combat_profile, duration_sec=extra_dur
                                 )
-                                collect_msg2 = self.primitives.scan_and_collect_nearby(3.5)
+                                collect_msg2, _loot2 = self._collect_and_verify_drops(4.5, camp_idx=camps_cleared + 1)
                                 combat_runs += 1
                                 combat_total_sec += extra_dur
                                 fast_result += f" -> combat#2 ({cres2.elapsed_sec:.1f}s) -> {collect_msg2}"
@@ -558,7 +637,7 @@ class WorldHuntTask:
                                 cres = self.combat_runner.run_loop(
                                     self.combat_profile, duration_sec=dur
                                 )
-                                collect_msg = self.primitives.scan_and_collect_nearby(3.5)
+                                collect_msg, _loot3 = self._collect_and_verify_drops(4.5, camp_idx=camps_cleared + 1)
                                 combat_runs += 1
                                 combat_total_sec += dur
                                 fast_result += (
@@ -573,7 +652,7 @@ class WorldHuntTask:
                                     cres2 = self.combat_runner.run_loop(
                                         self.combat_profile, duration_sec=extra_dur
                                     )
-                                    collect_msg2 = self.primitives.scan_and_collect_nearby(3.5)
+                                    collect_msg2, _loot4 = self._collect_and_verify_drops(4.5, camp_idx=camps_cleared + 1)
                                     combat_runs += 1
                                     combat_total_sec += extra_dur
                                     fast_result += (
