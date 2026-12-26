@@ -1,11 +1,11 @@
-"""Read-only Genshin material & monster knowledge base with optional BetterGI JSON import."""
+"""Read-only Genshin material & monster knowledge base with BetterGI JSON import & route matching."""
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+
+from src.bridge.bgi_assets import BgiRouteSummary, scan_bgi_routes_dir
 
 
 @dataclass(frozen=True)
@@ -15,6 +15,8 @@ class MaterialEntry:
     anchors: tuple[str, ...]
     tips: str = ""
     bgi_path: str = ""
+    terrain_tags: tuple[str, ...] = ()
+    target_count: int = 0
 
 
 _BUILTIN_ENTRIES: tuple[MaterialEntry, ...] = (
@@ -46,38 +48,55 @@ _BUILTIN_ENTRIES: tuple[MaterialEntry, ...] = (
 
 
 class MaterialKnowledgeBase:
-    """Provides concise read-only anchor hints and optional BetterGI route mappings to S2."""
+    """Provides concise read-only anchor hints, terrain tags, and BetterGI route matching to S2."""
 
     def __init__(self, extra_json_dir: Path | None = None) -> None:
         self._entries: dict[str, MaterialEntry] = {e.name: e for e in _BUILTIN_ENTRIES}
         self._bgi_routes: dict[str, list[str]] = {}
+        self._bgi_route_summaries: dict[str, list[BgiRouteSummary]] = {}
         if extra_json_dir is not None and extra_json_dir.exists():
             self.load_json_dir(extra_json_dir)
 
     def load_json_dir(self, directory: Path) -> int:
-        """Import route metadata / BetterGI-exported JSON files from a directory."""
-        loaded = 0
-        for p in sorted(directory.glob("*.json")):
-            try:
-                data: Any = json.loads(p.read_text(encoding="utf-8"))
-            except Exception:
+        """Recursively import BetterGI pathing JSON or legacy route metadata files."""
+        summaries = scan_bgi_routes_dir(directory)
+        for summ in summaries:
+            name = summ.material or summ.name
+            if not name:
                 continue
-            if not isinstance(data, dict):
-                continue
-            info = data.get("info") if isinstance(data.get("info"), dict) else data
-            name = str(info.get("material") or info.get("name") or p.stem).strip()
-            anchor = str(info.get("teleport_hint") or "").strip()
-            if name:
-                self._bgi_routes.setdefault(name, []).append(str(p.name))
-                if name not in self._entries:
-                    self._entries[name] = MaterialEntry(
-                        name=name,
-                        kind="specialty",
-                        anchors=(anchor,) if anchor else (),
-                        bgi_path=str(p.name),
-                    )
-                loaded += 1
-        return loaded
+            self._bgi_routes.setdefault(name, []).append(summ.rel_path)
+            self._bgi_route_summaries.setdefault(name, []).append(summ)
+
+            existing = self._entries.get(name)
+            if existing is None:
+                anchors = (summ.recommended_anchor,) if summ.recommended_anchor else ()
+                self._entries[name] = MaterialEntry(
+                    name=name,
+                    kind="specialty",
+                    anchors=anchors,
+                    tips=summ.description[:80] if summ.description else "",
+                    bgi_path=summ.rel_path,
+                    terrain_tags=summ.terrain_tags,
+                    target_count=summ.target_count,
+                )
+            else:
+                merged_anchors = list(existing.anchors)
+                if summ.recommended_anchor and summ.recommended_anchor not in merged_anchors:
+                    merged_anchors.append(summ.recommended_anchor)
+                merged_tags = list(existing.terrain_tags)
+                for tag in summ.terrain_tags:
+                    if tag not in merged_tags:
+                        merged_tags.append(tag)
+                self._entries[name] = MaterialEntry(
+                    name=existing.name,
+                    kind=existing.kind,
+                    anchors=tuple(merged_anchors),
+                    tips=existing.tips,
+                    bgi_path=existing.bgi_path or summ.rel_path,
+                    terrain_tags=tuple(merged_tags),
+                    target_count=max(existing.target_count, summ.target_count),
+                )
+        return len(summaries)
 
     def query(self, text: str) -> MaterialEntry | None:
         q = text.strip()
@@ -90,10 +109,31 @@ class MaterialKnowledgeBase:
                 return entry
         return None
 
-    def format_hint(self, goal_text: str) -> str:
+    def find_best_bgi_route(self, goal_text: str) -> BgiRouteSummary | None:
+        """Return the highest-yield matching BetterGI route summary for a goal, if any."""
+        q = goal_text.strip()
+        if not q:
+            return None
+        candidates: list[BgiRouteSummary] = []
+        for name, routes in self._bgi_route_summaries.items():
+            if name in q or q in name:
+                candidates.extend(routes)
+        if not candidates:
+            for routes in self._bgi_route_summaries.values():
+                for r in routes:
+                    if r.name and (r.name in q or q in r.name):
+                        candidates.append(r)
+        if not candidates:
+            return None
+        return max(candidates, key=lambda r: (r.target_count, r.waypoint_count))
+
+    def format_hint(self, goal_text: str, include_bgi_routes: bool = True) -> str:
         entry = self.query(goal_text)
         if entry is None:
             return ""
         anchors = ", ".join(entry.anchors) if entry.anchors else "无"
-        extra = f" | BGI路线: {','.join(self._bgi_routes[entry.name])}" if entry.name in self._bgi_routes else ""
-        return f"Prior({entry.name}/{entry.kind}): anchors=[{anchors}] {entry.tips}{extra}".strip()
+        tags_str = f" terrain=[{','.join(entry.terrain_tags)}]" if entry.terrain_tags else ""
+        extra = ""
+        if include_bgi_routes and entry.name in self._bgi_routes:
+            extra = f" | BGI路线: {','.join(self._bgi_routes[entry.name])}"
+        return f"Prior({entry.name}/{entry.kind}): anchors=[{anchors}]{tags_str} {entry.tips}{extra}".strip()

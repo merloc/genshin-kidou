@@ -445,6 +445,26 @@ def is_gliding_or_climbing(frame_bgr: np.ndarray) -> bool:
     return False
 
 
+def is_stamina_low(frame_bgr: np.ndarray) -> bool:
+    """Detect flashing red low-stamina arc inside the character stamina wheel ROI."""
+    if frame_bgr is None or frame_bgr.size == 0:
+        return False
+    h, w = frame_bgr.shape[:2]
+    scale_area = (w / 1280.0) * (h / 720.0)
+    stamina_roi = frame_bgr[int(h * 0.40) : int(h * 0.62), int(w * 0.54) : int(w * 0.60)]
+    if stamina_roi.size == 0:
+        return False
+    shsv = cv2.cvtColor(stamina_roi, cv2.COLOR_BGR2HSV)
+    red_px = int(
+        np.sum(
+            ((shsv[:, :, 0] <= 12) | (shsv[:, :, 0] >= 170))
+            & (shsv[:, :, 1] >= 165)
+            & (shsv[:, :, 2] >= 150)
+        )
+    )
+    return red_px >= max(12, int(round(28 * scale_area)))
+
+
 def crop_handbook_title(frame_bgr: np.ndarray) -> np.ndarray:
     """Crop the right-page monster title text in the Adventurer Handbook."""
     h, w = frame_bgr.shape[:2]

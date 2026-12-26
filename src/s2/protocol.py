@@ -15,6 +15,7 @@ VALID_OPS: frozenset[str] = frozenset(
         "UI_CLICK",
         "KEY",
         "NAV",
+        "GLIDE",
         "APPROACH",
         "STEER",
         "COMBAT",
@@ -144,5 +145,10 @@ def parse_compact_dsl(
         args["target"] = " ".join(pos)
     elif op == "ASK_BGI" and pos and "path" not in args:
         args["path"] = pos[0]
+    elif op == "GLIDE" and pos and "bearing" not in args:
+        try:
+            args["bearing"] = float(pos[0])
+        except ValueError:
+            pass
 
     return CompactCommand(op=op, args=args, raw=candidate, epoch_id=epoch_id, base_frame_ts=base_frame_ts)

@@ -101,6 +101,7 @@ NOOP
 KEY <key>
 UI_CLICK "<label>" | UI_CLICK <x_norm> <y_norm>
 NAV bearing=<0-360> sprint=<0|1> bias=<left|right|> ttl=<sec>
+GLIDE bearing=<0-360> ttl=<sec>
 APPROACH target="<name>" action=pickup ttl=<sec>
 STEER dx=<deg> dy=<deg> dur=<sec>
 COMBAT profile=<name> mode=engage ttl=<sec>
@@ -113,10 +114,26 @@ Rules:
 - Prefer semantic UI labels (e.g. UI_CLICK "冒险之证讨伐标签", UI_CLICK "传送") over guessing raw pixels.
 - Right-side [F] interaction prompts in the overworld (e.g. flowers, drops, chests, Statues) MUST be triggered with `KEY f`, `APPROACH`, or `LOOT`, NEVER `UI_CLICK`. Reserve `UI_CLICK` strictly for 2D menus, maps, and modal dialogs.
 - Only output `KEY f` when `F_items` is non-empty! When `F_items` is empty and `enemy_hp=False`, use `NAV bearing=<marker_ang or heading> sprint=1 ttl=3.0` (or `STEER dx=60 dur=0.5`) to move and explore.
-- If `depth` reports `cliff < 0.28`, steer or bias away from the cliff; if center `C < 0.36`, set `bias=left` or `bias=right` toward the more open side.
+- If `depth` reports `cliff < 0.28`: when `marker_elev=below` (and `stamina_low=False`) or crossing an open narrow valley toward a `level` marker, use `GLIDE bearing=<marker_ang or heading> ttl=4.0`; when `marker_elev=above`, NEVER jump off the cliff—use `NAV` with `bias=left|right` to climb or go around.
+- If center `C < 0.36`, set `bias=left` or `bias=right` toward the more open side.
 - Use `dets` bounding boxes (from YOLO-World) to spot enemies, treasure chests, glowing drops, or flowers and output `APPROACH target="<label>" action=pickup ttl=4.0` or `COMBAT`.
 - If `revive_modal=True`, output `KEY esc`.
 - If `enemy_hp=True`, output `COMBAT profile=default mode=engage ttl=8.0`.
 - After a fight ends and drops may be nearby, output `LOOT ttl=5.0`.
 - If nothing needs to change, output `NOOP`.
 """
+
+
+def build_stream_s2_system_prompt(bgi_enabled: bool = False) -> str:
+    """Return STREAM_S2_DSL_PROMPT tailored to whether BetterGI delegation is enabled."""
+    if bgi_enabled:
+        return (
+            STREAM_S2_DSL_PROMPT
+            + '- If Prior mentions a matching mature `BGI路线`, you may delegate with `ASK_BGI path="<rel_path.json>"`.\n'
+        )
+    lines = [
+        ln
+        for ln in STREAM_S2_DSL_PROMPT.splitlines()
+        if not ln.strip().startswith("ASK_BGI ")
+    ]
+    return "\n".join(lines) + "\n"

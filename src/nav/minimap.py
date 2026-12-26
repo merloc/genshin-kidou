@@ -16,6 +16,7 @@ class MarkerDetection:
     pixel_x: float
     pixel_y: float
     area: float
+    elevation: str = "unknown"
 
 
 def vector_to_bearing_deg(dx: float, dy: float) -> float:
@@ -216,6 +217,59 @@ def _is_excluded_minimap_corner(mx: float, my: float, w: int, h: int) -> bool:
     return False
 
 
+def detect_marker_elevation(
+    minimap_bgr: np.ndarray,
+    pixel_x: float,
+    pixel_y: float,
+    radius: float = 10.0,
+) -> str:
+    """Detect Genshin's small white ▲ ('above') or ▼ ('below') elevation triangle next to a minimap marker."""
+    if minimap_bgr is None or minimap_bgr.size == 0:
+        return "unknown"
+    h, w = minimap_bgr.shape[:2]
+    scale = min(h, w) / 166.0
+    hsv = cv2.cvtColor(minimap_bgr, cv2.COLOR_BGR2HSV)
+    half_x = max(4, int(round(6.0 * scale)))
+    gap = max(1, int(round(1.5 * scale)))
+    win_h = max(4, int(round(7.5 * scale)))
+
+    x1 = max(0, int(round(pixel_x)) - half_x)
+    x2 = min(w, int(round(pixel_x)) + half_x + 1)
+    if x2 - x1 < 4:
+        return "unknown"
+
+    ay2 = max(0, int(round(pixel_y - radius)) - gap)
+    ay1 = max(0, ay2 - win_h)
+    by1 = min(h, int(round(pixel_y + radius)) + gap)
+    by2 = min(h, by1 + win_h)
+
+    white_mask = (hsv[:, :, 1] <= 75) & (hsv[:, :, 2] >= 200)
+    min_px = max(4, int(round(4.0 * scale * scale)))
+
+    def _window_score(y1: int, y2: int) -> tuple[int, float]:
+        if y2 - y1 < 2:
+            return 0, 0.0
+        patch_w = white_mask[y1:y2, x1:x2]
+        patch_v = hsv[y1:y2, x1:x2, 2]
+        cnt = int(patch_w.sum())
+        bg_mask = ~patch_w
+        if cnt < min_px or int(bg_mask.sum()) < 4:
+            return 0, 0.0
+        contrast = float(patch_v[patch_w].mean()) - float(patch_v[bg_mask].mean())
+        if contrast < 30.0:
+            return 0, contrast
+        return cnt, contrast
+
+    above_cnt, above_contrast = _window_score(ay1, ay2)
+    below_cnt, below_contrast = _window_score(by1, by2)
+
+    if above_cnt >= min_px and above_cnt >= below_cnt + 2 and above_contrast >= 30.0:
+        return "above"
+    if below_cnt >= min_px and below_cnt >= above_cnt + 2 and below_contrast >= 30.0:
+        return "below"
+    return "level"
+
+
 def detect_monster_badge_marker(
     minimap_bgr: np.ndarray,
     allow_fallback: bool = True,
@@ -282,6 +336,7 @@ def detect_monster_badge_marker(
                 pixel_x=float(mx),
                 pixel_y=float(my),
                 area=area,
+                elevation=detect_marker_elevation(minimap_bgr, float(mx), float(my), float(r)),
             )
 
     # Pass 1b: FOV-cone-washed indigo monster badge (white 90° camera cone raises V to ~103..165)
@@ -325,6 +380,7 @@ def detect_monster_badge_marker(
                     pixel_x=float(mx),
                     pixel_y=float(my),
                     area=area,
+                    elevation=detect_marker_elevation(minimap_bgr, float(mx), float(my), float(r)),
                 )
 
     if best_det is not None or not allow_fallback:
@@ -378,6 +434,7 @@ def detect_monster_badge_marker(
                 pixel_x=float(mx),
                 pixel_y=float(my),
                 area=area,
+                elevation=detect_marker_elevation(minimap_bgr, float(mx), float(my), float(r)),
             )
 
     return best_det
@@ -443,6 +500,7 @@ def detect_yellow_tracking_marker(minimap_bgr: np.ndarray) -> MarkerDetection | 
                 pixel_x=mx,
                 pixel_y=my,
                 area=area,
+                elevation=detect_marker_elevation(minimap_bgr, mx, my, max(6.0, 0.5 * max(bw, bh))),
             )
 
     if best_det is not None:

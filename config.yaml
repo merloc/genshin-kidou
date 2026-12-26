@@ -129,6 +129,7 @@ s0:
 
 s1:
   enable_ocr: true
+  async_ocr: true          # 异步低优先级 OCR 线程 + RapidOCR(use_cls=False)
   enable_depth: true       # FP16 Depth Anything V2 Small (L/C/R/脚底悬崖 4 扇区深度)
   enable_detector: true    # FP16 YOLO-World 开词汇检测 (怪物/宝箱/掉落物/特产)
   depth_model_id: "depth-anything/Depth-Anything-V2-Small-hf"
@@ -145,6 +146,8 @@ s1:
   vram_min_free_gb: 1.5    # 4070 Ti 12GB 共存看门狗：余量低于此值自动降频深度/禁用检测
   grounding_backend: "ollama"              # 本地优先 qwen3-vl:4b；开通 Ark UI-TARS 后可切 "volcengine_ui_tars"（失败自动回退 ollama）
   grounding_model: "doubao-1-5-ui-tars-250328"
+  policy_mode: "heuristic" # heuristic | wm_bptt
+  wm_policy_weights: ""    # 例如 assets/models/wm_policy.npz
 
 s2:
   transport: "quasi_stream"         # quasi_stream | gemini_live | volc_vertc
@@ -153,7 +156,7 @@ s2:
   history_frames: 2
   history_size: [320, 180]
   current_size: [960, 540]
-  min_interval_sec: 0.8
+  min_interval_sec: 2.0
   max_idle_sec: 3.5
   motion_gate_threshold: 2.0
   compact_every_steps: 12
@@ -165,8 +168,13 @@ flywheel:
   clip_cooldown_sec: 4.0
   low_conf_min: 0.25
   low_conf_max: 0.55
+  s2_frame_size: [640, 360]          # 对齐 s2.local_frame_size，避免高分辨率采集域偏移
+  s2_jpeg_quality: 75                # 对齐本地 Ollama /api/chat JPEG 质量
+  simulate_low_graphics: false       # 大窗口高画质采集时可开启低画质退化仿真
+  low_graphics_render_scale: 0.72
 
 bgi_bridge:
   enabled: false
   host: "127.0.0.1"
   port: 18765
+  routes_dir: ""

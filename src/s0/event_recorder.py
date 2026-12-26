@@ -29,6 +29,34 @@ def _safe_imwrite_jpg(path: Path, bgr: np.ndarray, quality: int = 85) -> bool:
     return True
 
 
+def downsample_for_s2(
+    frame_bgr: np.ndarray,
+    target_size: tuple[int, int] = (640, 360),
+    simulate_low_graphics: bool = False,
+    render_scale: float = 0.72,
+) -> np.ndarray:
+    """Downsample high-res frames to canonical S2 size, optionally simulating Genshin low graphics."""
+    tw, th = max(16, int(target_size[0])), max(16, int(target_size[1]))
+    h, w = frame_bgr.shape[:2]
+    if w != tw or h != th:
+        out = cv2.resize(frame_bgr, (tw, th), interpolation=cv2.INTER_AREA)
+    else:
+        out = frame_bgr.copy()
+
+    if simulate_low_graphics:
+        scale = max(0.55, min(0.90, float(render_scale)))
+        rw = max(16, int(round(tw * scale)))
+        rh = max(16, int(round(th * scale)))
+        soft = cv2.resize(out, (rw, rh), interpolation=cv2.INTER_AREA)
+        out = cv2.resize(soft, (tw, th), interpolation=cv2.INTER_LINEAR)
+        # Mild saturation/contrast damping approximating lower shadow/post-processing quality
+        hsv = cv2.cvtColor(out, cv2.COLOR_BGR2HSV).astype(np.float32)
+        hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 0.90, 0.0, 255.0)
+        out = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+        out = cv2.convertScaleAbs(out, alpha=0.96, beta=3)
+    return out
+
+
 class EventFlywheelRecorder:
     """Buffers recent frames/states in RAM and writes disk clips only on flywheel events."""
 
@@ -75,7 +103,12 @@ class EventFlywheelRecorder:
             if (pkt.ts_mono - self._last_sample_ts) < self._sample_interval:
                 return
             self._last_sample_ts = pkt.ts_mono
-            self._frames.append((pkt.frame_id, pkt.ts_mono, pkt.bgr.copy()))
+            h, w = pkt.bgr.shape[:2]
+            if w > 1280 or h > 720:
+                buf_bgr = cv2.resize(pkt.bgr, (1280, 720), interpolation=cv2.INTER_AREA)
+            else:
+                buf_bgr = pkt.bgr.copy()
+            self._frames.append((pkt.frame_id, pkt.ts_mono, buf_bgr))
 
     def record_state(self, state: WorldState) -> None:
         if not self.config.enabled:
@@ -118,6 +151,93 @@ class EventFlywheelRecorder:
             rec.update(extra)
         with self._lock:
             self._actions.append(rec)
+
+    def record_s2_decision(
+        self,
+        frame_bgr: np.ndarray | None,
+        state_summary: str,
+        dsl_raw: str,
+        dsl_op: str,
+        world_state: WorldState | None = None,
+        source: str = "s2_teacher",
+        meta: dict[str, Any] | None = None,
+        save_frame: bool = True,
+    ) -> dict[str, Any] | None:
+        """Append an S2 decision or BetterGI-aligned SFT sample to s2_decisions.jsonl."""
+        if not self.config.enabled:
+            return None
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        frame_rel = ""
+        src_size: list[int] | None = None
+        saved_size: list[int] | None = None
+        if frame_bgr is not None and frame_bgr.size > 0:
+            fh, fw = frame_bgr.shape[:2]
+            src_size = [int(fw), int(fh)]
+        if save_frame and frame_bgr is not None and frame_bgr.size > 0:
+            frames_dir = self.output_dir / "s2_frames"
+            frames_dir.mkdir(parents=True, exist_ok=True)
+            fname = f"s2_{dt.datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.jpg"
+            ds_bgr = downsample_for_s2(
+                frame_bgr,
+                target_size=self.config.s2_frame_size,
+                simulate_low_graphics=self.config.simulate_low_graphics,
+                render_scale=self.config.low_graphics_render_scale,
+            )
+            if _safe_imwrite_jpg(frames_dir / fname, ds_bgr, quality=self.config.s2_jpeg_quality):
+                frame_rel = f"s2_frames/{fname}"
+                sh, sw = ds_bgr.shape[:2]
+                saved_size = [int(sw), int(sh)]
+        rec: dict[str, Any] = {
+            "ts_mono": time.monotonic(),
+            "saved_at": dt.datetime.now().isoformat(timespec="seconds"),
+            "source": str(source),
+            "frame_path": frame_rel,
+            "source_frame_size": src_size,
+            "saved_frame_size": saved_size,
+            "state_summary": str(state_summary),
+            "dsl_raw": str(dsl_raw).strip(),
+            "dsl_op": str(dsl_op).strip().upper(),
+            "screen_state": world_state.screen_state if world_state is not None else "unknown",
+            "in_loading": bool(world_state.in_loading) if world_state is not None else False,
+            "enemy_hp_present": bool(world_state.enemy_hp_present) if world_state is not None else False,
+            "interact_items": list(world_state.interact_items) if world_state is not None else [],
+            "det_labels": [b.label for b in world_state.detections] if world_state is not None else [],
+            "marker_elev": world_state.marker_elev if world_state is not None else "unknown",
+            "stamina_low": bool(world_state.stamina_low) if world_state is not None else False,
+            "post_outcome_2s": "unknown",
+        }
+        if meta:
+            rec.update(meta)
+        out_path = self.output_dir / "s2_decisions.jsonl"
+        with self._lock:
+            with out_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return rec
+
+    def record_transition(
+        self,
+        state_vec: np.ndarray | list[float],
+        action_vec: np.ndarray | list[float],
+        next_state_vec: np.ndarray | list[float],
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Append a 10Hz physics transition (s_t, a_t, s_{t+1}) to wm_transitions.jsonl."""
+        if not self.config.enabled:
+            return None
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        rec: dict[str, Any] = {
+            "ts_mono": time.monotonic(),
+            "s": [round(float(x), 5) for x in state_vec],
+            "a": [round(float(x), 5) for x in action_vec],
+            "s_next": [round(float(x), 5) for x in next_state_vec],
+        }
+        if meta:
+            rec.update(meta)
+        out_path = self.output_dir / "wm_transitions.jsonl"
+        with self._lock:
+            with out_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return rec
 
     def trigger(self, trigger_type: str, metadata: dict[str, Any] | None = None, now_mono: float | None = None) -> bool:
         """Snapshot the ring buffer and enqueue clip persistence if outside cooldown."""

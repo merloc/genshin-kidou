@@ -72,11 +72,45 @@ class BgiBridgeServer:
             self.on_lock_change(False, f"bgi_done#{task_id}:{note}")
         return {"ok": True, "task_id": task_id}
 
+    def update_progress(
+        self,
+        task_id: int,
+        wp_index: int = 0,
+        wp_type: str = "",
+        move_mode: str = "",
+        action: str = "",
+        note: str = "",
+    ) -> dict[str, Any]:
+        with self._lock:
+            active = self._active_task
+            if active is None or int(active["id"]) != int(task_id):
+                return {"ok": False, "error": "task_not_active"}
+            progress = {
+                "task_id": int(task_id),
+                "wp_index": int(wp_index),
+                "wp_type": str(wp_type),
+                "move_mode": str(move_mode),
+                "action": str(action),
+                "note": str(note),
+                "updated_at": time.time(),
+            }
+            active["progress"] = progress
+            return {"ok": True, "progress": progress}
+
+    def get_active_progress(self) -> dict[str, Any] | None:
+        with self._lock:
+            if self._active_task is None:
+                return None
+            prog = self._active_task.get("progress")
+            return dict(prog) if isinstance(prog, dict) else None
+
     def status(self) -> dict[str, Any]:
         with self._lock:
+            active = self._active_task
             return {
-                "locked": self._active_task is not None,
-                "active": self._active_task,
+                "locked": active is not None,
+                "active": active,
+                "progress": dict(active["progress"]) if (active and isinstance(active.get("progress"), dict)) else None,
                 "pending": len(self._queue),
                 "completed": len(self._history),
             }
@@ -121,6 +155,16 @@ class BgiBridgeServer:
                 if self.path == "/enqueue":
                     task = bridge.enqueue(str(body.get("path", "")), body.get("meta"))
                     self._send_json(200, {"ok": True, "task": task})
+                elif self.path == "/progress":
+                    res = bridge.update_progress(
+                        int(body.get("id", -1)),
+                        wp_index=int(body.get("wp_index", 0) or 0),
+                        wp_type=str(body.get("wp_type", "")),
+                        move_mode=str(body.get("move_mode", "")),
+                        action=str(body.get("action", "")),
+                        note=str(body.get("note", "")),
+                    )
+                    self._send_json(200 if res.get("ok") else 409, res)
                 elif self.path == "/complete":
                     res = bridge.complete(
                         int(body.get("id", -1)),

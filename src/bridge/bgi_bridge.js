@@ -13,13 +13,22 @@ const BRIDGE_URL = "http://127.0.0.1:18765";
             const data = JSON.parse(resp.body || "{}");
             if (data.task && data.task.path) {
                 log.info(`Executing delegated route: ${data.task.path}`);
-                await pathingScript.runFile(data.task.path);
-                await http.request({
-                    method: "POST",
-                    url: `${BRIDGE_URL}/complete`,
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ id: data.task.id, ok: true, note: "done" }),
-                });
+                let ok = true;
+                let note = "done";
+                try {
+                    await pathingScript.runFile(data.task.path);
+                } catch (runErr) {
+                    ok = false;
+                    note = String(runErr);
+                    log.warn(`delegated route error: ${note}`);
+                } finally {
+                    await http.request({
+                        method: "POST",
+                        url: `${BRIDGE_URL}/complete`,
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ id: data.task.id, ok, note }),
+                    });
+                }
             }
         } catch (err) {
             log.warn(`bridge poll error: ${err}`);

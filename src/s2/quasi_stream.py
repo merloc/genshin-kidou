@@ -17,7 +17,7 @@ import numpy as np
 
 from src.brain.client import resize_for_vlm
 from src.brain.cost import CostTracker
-from src.brain.prompts import STREAM_S2_DSL_PROMPT
+from src.brain.prompts import STREAM_S2_DSL_PROMPT, build_stream_s2_system_prompt
 from src.capture.screen import encode_jpeg_base64
 from src.config import BackendConfig, S2Config
 from src.runtime.bus import RuntimeBus
@@ -51,6 +51,7 @@ def format_world_state_summary(state: WorldState | None) -> str:
         f"epoch={state.epoch_id} screen={state.screen_state} loading={state.in_loading} "
         f"revive_modal={state.revive_modal_open} heading={state.heading_deg} "
         f"marker_ang={state.marker_angle_deg} marker_dist={state.marker_norm_dist} "
+        f"marker_elev={state.marker_elev} stamina_low={state.stamina_low} "
         f"enemy_hp={state.enemy_hp_present} enemy_x={state.enemy_hp_x_norm} "
         f"dead={state.party_dead_count} stuck={state.stuck_score:.2f} "
         f"depth=({depth}) dets=[{dets}] F_items=[{items}]"
@@ -139,13 +140,14 @@ class QuasiStreamBrain:
             ok, buf = cv2.imencode(".jpg", frm, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
             if ok:
                 b64_images.append(base64.b64encode(buf.tobytes()).decode("ascii"))
+        sys_prompt = build_stream_s2_system_prompt(bgi_enabled=(self.on_bgi_request is not None))
         payload = {
             "model": self.backend_config.model,
             "stream": False,
             "think": False,
             "options": {"temperature": 0.1, "num_predict": 48},
             "messages": [
-                {"role": "system", "content": STREAM_S2_DSL_PROMPT},
+                {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": user_prompt, "images": b64_images},
                 {"role": "assistant", "content": "<think>\n\n</think>\n"},
             ],
@@ -188,8 +190,9 @@ class QuasiStreamBrain:
             b64, _ = encode_jpeg_base64(frm, quality=qual)
             content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
 
+        sys_prompt = build_stream_s2_system_prompt(bgi_enabled=(self.on_bgi_request is not None))
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": STREAM_S2_DSL_PROMPT},
+            {"role": "system", "content": sys_prompt},
             {"role": "user", "content": content},
         ]
         max_tok = 1536 if self.is_local_ollama else 64
@@ -283,7 +286,10 @@ class QuasiStreamBrain:
             thumb = resize_for_vlm(frame.bgr, self.s2_config.history_size)
             self.memory.push_thumbnail(thumb)
 
-        hint = self.knowledge.format_hint(self.goal_text)
+        hint = self.knowledge.format_hint(
+            self.goal_text,
+            include_bgi_routes=(self.on_bgi_request is not None),
+        )
         mem_ctx = self.memory.render_prompt_context()
         user_prompt = "\n".join(
             p
@@ -337,9 +343,11 @@ class QuasiStreamBrain:
             self.bus.done_reason = str(cmd.args.get("reason", "done"))
         elif cmd.op == "ASK_BGI":
             path = str(cmd.args.get("path", "")).strip()
-            self.bus.set_bgi_locked(True, f"path={path}")
             if self.on_bgi_request is not None and path:
-                self.on_bgi_request(path)
+                if self.on_bgi_request(path):
+                    self.bus.set_bgi_locked(True, f"path={path}")
+            else:
+                self.memory.add_event("ignored_bgi_disabled")
         elif cmd.op not in ("NOOP",):
             ttl = float(cmd.args.get("ttl", 4.0))
             self.bus.set_subgoal(

@@ -59,6 +59,8 @@ class WorldState:
     vram_free_gb: float | None = None
     marker_angle_deg: float | None = None
     marker_norm_dist: float | None = None
+    marker_elev: str = "unknown"
+    stamina_low: bool = False
     oculus_detected: bool = False
     screen_state: str = "overworld"
     enemy_hp_x_norm: int | None = None

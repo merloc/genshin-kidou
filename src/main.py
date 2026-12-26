@@ -9,9 +9,31 @@ import time
 from pathlib import Path
 
 import cv2
-from rich.console import Console
-from rich.panel import Panel
-from rich.table import Table
+try:
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.table import Table
+except ImportError:  # pragma: no cover - optional in minimal test envs
+    class Console:  # type: ignore[no-redef]
+        def print(self, *args: object, **kwargs: object) -> None:
+            print(*args)
+
+    def Panel(content: object, title: str = "", **_kwargs: object) -> str:  # type: ignore[no-redef]
+        return f"[{title}]\n{content}" if title else str(content)
+
+    class Table:  # type: ignore[no-redef]
+        def __init__(self, title: str = "", **_kwargs: object) -> None:
+            self.title = title
+            self.rows: list[tuple[object, ...]] = []
+
+        def add_column(self, *_args: object, **_kwargs: object) -> None:
+            return None
+
+        def add_row(self, *args: object, **_kwargs: object) -> None:
+            self.rows.append(args)
+
+        def __str__(self) -> str:
+            return "\n".join(" | ".join(str(c) for c in r) for r in self.rows)
 
 from src.brain import (
     MILESTONE1_TOOLS,
@@ -1077,21 +1099,43 @@ def cmd_agent(
     vram_guard = VramWatchdog(min_free_gb=cfg.s1.vram_min_free_gb)
     vram_init = vram_guard.check(force=True)
     vram_str = f"{vram_init.free_gb:.2f}GB free" if vram_init.free_gb is not None else "n/a"
+    wm_policy = None
+    if cfg.s1.policy_mode == "wm_bptt" and cfg.s1.wm_policy_weights:
+        wp_cfg = Path(cfg.s1.wm_policy_weights)
+        wp_path = wp_cfg if wp_cfg.is_absolute() else (cfg.project_root / wp_cfg)
+        if wp_path.exists():
+            from src.s1.wm_policy import WorldModelPolicy
+
+            wm_policy = WorldModelPolicy.from_checkpoint(wp_path)
     console.print(
-        f"[dim]S1 感知: OCR={cfg.s1.enable_ocr} | Depth={'ON' if depth.enabled else 'OFF'}({cfg.s1.depth_model_id}) | "
+        f"[dim]S1 感知: OCR={cfg.s1.enable_ocr}(async={cfg.s1.async_ocr}) | Depth={'ON' if depth.enabled else 'OFF'}({cfg.s1.depth_model_id}) | "
         f"Detector={'ON' if detector.enabled else 'OFF'}({cfg.s1.detector_weights}) | "
-        f"Grounding={vlm_ground_src} | VRAM={vram_str}[/dim]"
+        f"Grounding={vlm_ground_src} | Policy={'wm_bptt' if wm_policy is not None else 'heuristic'} | VRAM={vram_str}[/dim]"
     )
+    bgi_observer = None
+    bgi_progress_fn = None
+    if bridge is not None:
+        from src.s0.bgi_observer import BgiSidecarObserver
+
+        bgi_observer = BgiSidecarObserver(
+            recorder=recorder,
+            yaw_gain_px_per_deg=cfg.s0.yaw_gain_px_per_deg,
+            save_sft_frames=not dry_run,
+        )
+        bgi_progress_fn = bridge.get_active_progress
     s1 = S1PerceptionThread(
         bus=bus,
         game_config=cfg.game,
-        servo_logic=VisualServo(combat_stepper=stepper, ocr=ocr, grounder=grounder),
+        servo_logic=VisualServo(combat_stepper=stepper, ocr=ocr, grounder=grounder, wm_policy=wm_policy),
         ocr=ocr,
         depth=depth,
         detector=detector,
         vram_guard=vram_guard,
         flywheel_recorder=recorder,
         hz=cfg.runtime.s1_hz,
+        async_ocr=(cfg.s1.async_ocr and not dry_run),
+        bgi_observer=bgi_observer,
+        bgi_progress_fn=bgi_progress_fn,
     )
 
     milestone_snaps = {"combat": False, "pickup": 0}
@@ -1116,18 +1160,37 @@ def cmd_agent(
                 if pkt_c is not None:
                     cv2.imwrite(str(agent_log_dir / "combat_start.jpg"), pkt_c.bgr)
                     milestone_snaps["combat"] = True
+        if not dry_run and recorder.config.enabled:
+            from src.s2.quasi_stream import format_world_state_summary
+
+            pkt_s2 = bus.get_latest_frame()
+            recorder.record_s2_decision(
+                frame_bgr=pkt_s2.bgr if pkt_s2 is not None else None,
+                state_summary=format_world_state_summary(ws_now),
+                dsl_raw=cmd.raw,
+                dsl_op=cmd.op,
+                world_state=ws_now,
+                source=f"s2:{backend_cfg.name}",
+                save_frame=True,
+            )
         if hud is not None:
             hud.update(mode_badge="VLM", last_action=f"{cmd.op}: {cmd.raw[:60]}")
 
     brain_client = None if dry_run else VLMBrainClient(backend_cfg)
     infer_fn = (lambda _imgs, _p: ("NOOP", 0, 0, 0.01)) if dry_run else None
+    kb = MaterialKnowledgeBase(cfg.routes_path)
+    if cfg.bgi_bridge.routes_dir:
+        bgi_rdir = Path(cfg.bgi_bridge.routes_dir)
+        bgi_rdir_abs = bgi_rdir if bgi_rdir.is_absolute() else (cfg.project_root / bgi_rdir)
+        if bgi_rdir_abs.exists():
+            kb.load_json_dir(bgi_rdir_abs)
     s2 = QuasiStreamBrain(
         bus=bus,
         s2_config=cfg.s2,
         goal_text=goal,
         backend_config=backend_cfg,
         brain_client=brain_client,
-        knowledge=MaterialKnowledgeBase(cfg.routes_path),
+        knowledge=kb,
         max_cost_cny=max_cost,
         max_steps=max_steps,
         infer_fn=infer_fn,
@@ -1218,6 +1281,213 @@ def cmd_bgi_bridge(cfg: AppConfig, host: str | None, port: int | None) -> int:
         pass
     finally:
         server.stop()
+    return 0
+
+
+def cmd_bgi_import_routes(cfg: AppConfig, src_dir: str) -> int:
+    from src.bridge.bgi_assets import scan_bgi_routes_dir
+
+    target = Path(src_dir)
+    if not target.exists():
+        console.print(f"[bold red]目录不存在: {target}[/bold red]")
+        return 1
+    summaries = scan_bgi_routes_dir(target)
+    table = Table(title=f"BetterGI 路线库扫描 ({len(summaries)} 条)")
+    table.add_column("材料")
+    table.add_column("路线名称")
+    table.add_column("点位数")
+    table.add_column("推荐锚点")
+    table.add_column("地形标签")
+    for s in summaries[:40]:
+        table.add_row(
+            s.material,
+            s.name,
+            str(s.target_count or s.waypoint_count),
+            s.recommended_anchor or "-",
+            ",".join(s.terrain_tags) or "-",
+        )
+    console.print(table)
+    return 0
+
+
+def cmd_bgi_import_combat(
+    cfg: AppConfig,
+    src_file: str,
+    profile_name: str,
+    out_dir: str | None,
+) -> int:
+    from src.bridge.bgi_assets import convert_bgi_combat_script, export_combat_profile_yaml
+
+    src_path = Path(src_file)
+    if not src_path.is_file():
+        console.print(f"[bold red]文件不存在: {src_path}[/bold red]")
+        return 1
+    text = src_path.read_text(encoding="utf-8")
+    profile = convert_bgi_combat_script(text, profile_name=profile_name)
+    target_dir = Path(out_dir) if out_dir else cfg.combat_profiles_path
+    out_path = export_combat_profile_yaml(profile, target_dir / f"{profile.name}.yaml")
+    console.print(
+        Panel(
+            f"profile={profile.name} | slots={profile.slots} | steps={len(profile.rotation)}\n已导出: {out_path}",
+            title="BetterGI 战斗宏导入完成",
+        )
+    )
+    return 0
+
+
+def cmd_bgi_observe(
+    cfg: AppConfig,
+    duration_sec: float,
+    dry_run: bool,
+    fullscreen: bool,
+    enable_depth: bool = True,
+    enable_ocr: bool = True,
+    bridge_url: str = "",
+    simulate_low_graphics: bool = False,
+    s2_size: str = "",
+) -> int:
+    import json as _json
+    import urllib.request as _urllib_req
+    import numpy as np
+    from dataclasses import replace as _replace
+    from src.nav.minimap import (
+        detect_player_heading,
+        detect_yellow_tracking_marker,
+        minimap_displacement_score,
+    )
+    from src.nav.screen_state import classify_hunt_screen, is_gliding_or_climbing, is_stamina_low
+    from src.runtime.types import FramePacket, WorldState
+    from src.s0.bgi_observer import BgiSidecarObserver, InputSnapshot
+    from src.s0.capture_thread import make_synthetic_captured_frame
+    from src.s0.event_recorder import EventFlywheelRecorder
+    from src.s1.depth import DepthObstacleEstimator
+    from src.s1.ocr import AsyncOCRWorker, PickupOCR
+    from src.tasks.domain_detectors import find_enemy_hp_center_x_norm
+
+    fw_cfg = cfg.flywheel
+    if simulate_low_graphics:
+        fw_cfg = _replace(fw_cfg, simulate_low_graphics=True)
+    if s2_size.strip() and "x" in s2_size.lower():
+        try:
+            sw, sh = [int(p.strip()) for p in s2_size.lower().split("x", 1)]
+            if sw > 0 and sh > 0:
+                fw_cfg = _replace(fw_cfg, s2_frame_size=(sw, sh))
+        except ValueError:
+            pass
+
+    recorder = EventFlywheelRecorder(fw_cfg, project_root=cfg.project_root)
+    probe = (lambda: InputSnapshot(move_y=1.0, sprint=True)) if dry_run else None
+    observer = BgiSidecarObserver(
+        recorder=recorder,
+        input_probe_fn=probe,
+        yaw_gain_px_per_deg=cfg.s0.yaw_gain_px_per_deg,
+        save_sft_frames=not dry_run,
+    )
+    capturer = None if dry_run else ScreenCapturer(cfg.game, prefer_dxcam=False)
+    depth = DepthObstacleEstimator(
+        enabled=(not dry_run and cfg.s1.enable_depth and enable_depth),
+        model_id=cfg.s1.depth_model_id,
+    )
+    ocr_enabled = (not dry_run and cfg.s1.enable_ocr and enable_ocr)
+    ocr_worker = AsyncOCRWorker(PickupOCR(enabled=ocr_enabled)) if ocr_enabled else None
+    if ocr_worker is not None:
+        ocr_worker.start()
+
+    status_url = f"{bridge_url.strip().rstrip('/')}/status" if bridge_url.strip() else ""
+    prev_mm: np.ndarray | None = None
+    logged_win_info = False
+    deadline = time.monotonic() + max(0.2, float(duration_sec))
+    tick = 0
+    try:
+        while time.monotonic() < deadline:
+            t0 = time.monotonic()
+            tick += 1
+            if dry_run:
+                bgr = np.full((cfg.game.target_height, cfg.game.target_width, 3), 100, dtype=np.uint8)
+                cap = make_synthetic_captured_frame(bgr, title="BgiObserveDryRun")
+                ws = WorldState(ts_mono=t0, epoch_id=1, screen_state="overworld", heading_deg=0.0, marker_norm_dist=0.5)
+                prog = None
+            else:
+                assert capturer is not None
+                cap = capturer.capture_game(fallback_fullscreen=fullscreen)
+                if not logged_win_info:
+                    logged_win_info = True
+                    ww, wh = cap.window_rect.width, cap.window_rect.height
+                    console.print(
+                        f"[dim]bgi-observe 源窗口: {ww}x{wh} -> 感知 {cfg.game.target_width}x{cfg.game.target_height} "
+                        f"-> S2存盘 {fw_cfg.s2_frame_size[0]}x{fw_cfg.s2_frame_size[1]} "
+                        f"(low_gfx_sim={fw_cfg.simulate_low_graphics})[/dim]"
+                    )
+                    if wh > 0 and abs((ww / wh) - (16.0 / 9.0)) > 0.03:
+                        console.print(
+                            f"[yellow]警告：当前窗口比例 ({ww}x{wh}) 非标准 16:9，UI/小地图归一化坐标可能出现偏移！[/yellow]"
+                        )
+                bgr = cap.target_bgr
+                mm = crop_minimap(bgr, cfg.game.minimap_roi)
+                scr = classify_hunt_screen(bgr)
+                in_ow = (scr == "overworld")
+                marker = detect_yellow_tracking_marker(mm) if in_ow else None
+                stuck_score = 0.0
+                if prev_mm is not None and in_ow:
+                    disp = minimap_displacement_score(prev_mm, mm)
+                    stuck_score = max(0.0, min(1.0, 1.0 - (disp / 4.0)))
+                prev_mm = mm if in_ow else None
+
+                enemy_x = find_enemy_hp_center_x_norm(bgr) if in_ow else None
+                sectors = depth.estimate_sectors(bgr) if (in_ow and depth.enabled) else None
+                interact_items: tuple[str, ...] = ()
+                pickup_toasts: tuple[str, ...] = ()
+                if ocr_worker is not None and in_ow:
+                    if tick % 5 == 1:
+                        ocr_worker.submit(bgr, ts_mono=t0)
+                    interact_items, pickup_toasts, _ = ocr_worker.latest()
+
+                ws = WorldState(
+                    ts_mono=t0,
+                    epoch_id=1,
+                    screen_state=scr,
+                    in_loading=(scr == "loading"),
+                    heading_deg=detect_player_heading(mm) if in_ow else None,
+                    depth_sectors=sectors,
+                    interact_items=interact_items,
+                    pickup_toasts=pickup_toasts,
+                    enemy_hp_present=(enemy_x is not None),
+                    enemy_hp_x_norm=enemy_x,
+                    stuck_score=round(stuck_score, 3),
+                    marker_angle_deg=marker.angle_deg if marker is not None else None,
+                    marker_norm_dist=marker.norm_dist if marker is not None else None,
+                    marker_elev=marker.elevation if marker is not None else "unknown",
+                    gliding=is_gliding_or_climbing(bgr) if in_ow else False,
+                    stamina_low=is_stamina_low(bgr) if in_ow else False,
+                )
+                prog = None
+                if status_url:
+                    try:
+                        with _urllib_req.urlopen(status_url, timeout=0.1) as resp:
+                            st_data = _json.loads(resp.read().decode("utf-8"))
+                        if isinstance(st_data.get("progress"), dict):
+                            prog = st_data["progress"]
+                    except Exception:
+                        prog = None
+
+            pkt = FramePacket(frame_id=tick, ts_mono=t0, bgr=bgr, window_rect=cap.window_rect)
+            observer.step_once(pkt, ws, bgi_progress=prog, now_mono=t0)
+            rem = 0.1 - (time.monotonic() - t0)
+            if rem > 0:
+                time.sleep(0.01 if dry_run else rem)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if ocr_worker is not None:
+            ocr_worker.stop()
+    console.print(
+        Panel(
+            f"transitions={observer.transitions_recorded} | sft_samples={observer.sft_recorded}\n"
+            f"depth={'ON' if depth.enabled else 'OFF'} | ocr={'ON' if ocr_enabled else 'OFF'}\n"
+            f"output_dir={recorder.output_dir}",
+            title="BetterGI 只读旁路采集完成",
+        )
+    )
     return 0
 
 
@@ -1360,6 +1630,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_bgi.add_argument("--host", default=None, help="监听地址（默认 127.0.0.1）")
     p_bgi.add_argument("--port", type=int, default=None, help="监听端口（默认 18765）")
 
+    p_bgi_r = sub.add_parser("bgi-import-routes", help="离线扫描 BetterGI 地图追踪 JSON 路线库")
+    p_bgi_r.add_argument("--src", required=True, help="BetterGI pathing 目录路径")
+
+    p_bgi_c = sub.add_parser("bgi-import-combat", help="将 BetterGI 战斗策略脚本导入为 CombatProfile YAML")
+    p_bgi_c.add_argument("--src", required=True, help="BetterGI 战斗宏脚本文件路径")
+    p_bgi_c.add_argument("--name", required=True, help="导出的配队 profile 名称")
+    p_bgi_c.add_argument("--out-dir", default=None, help="输出目录（默认 src/combat/profiles）")
+
+    p_bgi_o = sub.add_parser("bgi-observe", help="只读旁路观测 BetterGI 跑图并采集 10Hz 转移与 SFT 样本")
+    p_bgi_o.add_argument("--duration", type=float, default=60.0, help="采集时长（秒）")
+    p_bgi_o.add_argument("--dry-run", action="store_true", help="离线演练模式")
+    p_bgi_o.add_argument("--fullscreen", action="store_true", help="未找到窗口时回退全屏")
+    p_bgi_o.add_argument("--no-depth", action="store_true", help="关闭 Depth Anything V2 深度估计")
+    p_bgi_o.add_argument("--no-ocr", action="store_true", help="关闭异步 RapidOCR 交互/拾取识别")
+    p_bgi_o.add_argument("--bridge-url", default="", help="可选 BetterGI Bridge 地址（如 http://127.0.0.1:18765）用于轮询 /status 路点进度")
+    p_bgi_o.add_argument("--simulate-low-graphics", action="store_true", help="大窗口高画质采集时启用低画质退化仿真")
+    p_bgi_o.add_argument("--s2-size", default="", help="覆盖 S2 存盘下采样尺寸（如 640x360）")
+
     p_fw = sub.add_parser("flywheel-export", help="汇总飞轮难例切片并导出 Ultralytics YOLO 数据集")
     p_fw.add_argument("--clips-dir", default=None, help="切片目录（默认 logs/flywheel）")
     p_fw.add_argument("--out-dir", default="logs/yolo_dataset", help="导出目录")
@@ -1492,6 +1780,27 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.command == "bgi-bridge":
         return cmd_bgi_bridge(cfg, host=args.host, port=args.port)
+    if args.command == "bgi-import-routes":
+        return cmd_bgi_import_routes(cfg, src_dir=args.src)
+    if args.command == "bgi-import-combat":
+        return cmd_bgi_import_combat(
+            cfg,
+            src_file=args.src,
+            profile_name=args.name,
+            out_dir=args.out_dir,
+        )
+    if args.command == "bgi-observe":
+        return cmd_bgi_observe(
+            cfg,
+            duration_sec=args.duration,
+            dry_run=args.dry_run,
+            fullscreen=args.fullscreen,
+            enable_depth=not args.no_depth,
+            enable_ocr=not args.no_ocr,
+            bridge_url=args.bridge_url,
+            simulate_low_graphics=args.simulate_low_graphics,
+            s2_size=args.s2_size,
+        )
     if args.command == "flywheel-export":
         return cmd_flywheel_export(
             cfg,

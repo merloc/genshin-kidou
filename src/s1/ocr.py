@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import difflib
+import threading
+import time
 from typing import Callable, Iterable
 
 import numpy as np
@@ -104,7 +106,10 @@ class PickupOCR:
         try:
             from rapidocr_onnxruntime import RapidOCR  # type: ignore
 
-            self._engine = RapidOCR()
+            try:
+                self._engine = RapidOCR(use_cls=False)
+            except TypeError:
+                self._engine = RapidOCR()
         except Exception:
             self._engine = None
 
@@ -159,3 +164,68 @@ class PickupOCR:
             if len(item) >= 2 and difflib.SequenceMatcher(None, item, t).ratio() >= 0.72:
                 return item
         return None
+
+
+class AsyncOCRWorker:
+    """Single-slot latest-frame async OCR worker keeping S1PerceptionThread non-blocking."""
+
+    def __init__(self, ocr: PickupOCR) -> None:
+        self.ocr = ocr
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._pending: tuple[np.ndarray, float] | None = None
+        self._latest_interact: tuple[str, ...] = ()
+        self._latest_toasts: tuple[str, ...] = ()
+        self._latest_ts: float = -1e9
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run, name="kidou-ocr-async", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        with self._cond:
+            self._cond.notify_all()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._thread = None
+
+    def submit(self, frame_bgr: np.ndarray, ts_mono: float | None = None) -> None:
+        if frame_bgr is None or frame_bgr.size == 0:
+            return
+        ts = time.monotonic() if ts_mono is None else ts_mono
+        with self._cond:
+            self._pending = (frame_bgr.copy(), ts)
+            self._cond.notify()
+
+    def latest(self) -> tuple[tuple[str, ...], tuple[str, ...], float]:
+        with self._lock:
+            return self._latest_interact, self._latest_toasts, self._latest_ts
+
+    def _run(self) -> None:
+        while not self._stop_event.is_set():
+            item: tuple[np.ndarray, float] | None = None
+            with self._cond:
+                while self._pending is None and not self._stop_event.is_set():
+                    self._cond.wait(timeout=0.2)
+                if self._stop_event.is_set():
+                    break
+                item = self._pending
+                self._pending = None
+            if item is None:
+                continue
+            frame_bgr, ts = item
+            try:
+                interact = self.ocr.read_interact_items(frame_bgr)
+                toasts = self.ocr.read_pickup_toasts(frame_bgr)
+                with self._lock:
+                    self._latest_interact = interact
+                    self._latest_toasts = toasts
+                    self._latest_ts = ts
+            except Exception:
+                continue

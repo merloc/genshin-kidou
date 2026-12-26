@@ -64,6 +64,13 @@ def filter_hud_and_self_boxes(boxes: Sequence[DetectionBox]) -> list[DetectionBo
             and 400 <= cy <= 780
         ):
             continue
+        # Right-side party member portraits (prevents "person" false hits on HUD)
+        if (
+            box.label.strip().lower() in _AVATAR_LABELS
+            and cx > 890
+            and 220 <= cy <= 560
+        ):
+            continue
         kept.append(box)
     return kept
 

@@ -8,7 +8,10 @@ from typing import Any
 
 import cv2
 import numpy as np
-from openai import OpenAI
+try:
+    from openai import OpenAI
+except ImportError:  # pragma: no cover - optional in minimal test envs
+    OpenAI = None  # type: ignore[assignment]
 
 from src.brain.cost import CostTracker
 from src.brain.prompts import BASE_AGENT_SYSTEM_PROMPT, JSON_FALLBACK_SUFFIX
@@ -53,6 +56,8 @@ class VLMBrainClient:
                 f"后端 '{backend.name}' 缺少 API Key！请在项目根目录创建 .env 并设置 "
                 f"{backend.api_key_env}=你的Key（可参考 .env.example）。"
             )
+        if OpenAI is None:
+            raise RuntimeError("openai package is required to instantiate VLMBrainClient")
         self.client = OpenAI(
             api_key=api_key,
             base_url=backend.base_url,

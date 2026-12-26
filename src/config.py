@@ -9,7 +9,11 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import yaml
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ImportError:  # pragma: no cover - optional in minimal test envs
+    def load_dotenv(*_args: Any, **_kwargs: Any) -> bool:
+        return False
 
 
 @dataclass
@@ -133,6 +137,7 @@ class S0Config:
 @dataclass
 class S1Config:
     enable_ocr: bool = True
+    async_ocr: bool = True
     enable_depth: bool = True
     enable_detector: bool = True
     depth_model_id: str = "depth-anything/Depth-Anything-V2-Small-hf"
@@ -150,6 +155,8 @@ class S1Config:
     vram_min_free_gb: float = 1.5
     grounding_backend: str = "volcengine_ui_tars"
     grounding_model: str = "doubao-1-5-ui-tars-250328"
+    policy_mode: str = "heuristic"
+    wm_policy_weights: str = ""
 
 
 @dataclass
@@ -174,6 +181,10 @@ class FlywheelConfig:
     clip_cooldown_sec: float = 4.0
     low_conf_min: float = 0.25
     low_conf_max: float = 0.55
+    s2_frame_size: tuple[int, int] = (640, 360)
+    s2_jpeg_quality: int = 75
+    simulate_low_graphics: bool = False
+    low_graphics_render_scale: float = 0.72
 
 
 @dataclass
@@ -181,6 +192,7 @@ class BgiBridgeConfig:
     enabled: bool = False
     host: str = "127.0.0.1"
     port: int = 18765
+    routes_dir: str = ""
 
 
 @dataclass
@@ -393,6 +405,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     )
     s1 = S1Config(
         enable_ocr=bool(raw_s1.get("enable_ocr", True)),
+        async_ocr=bool(raw_s1.get("async_ocr", True)),
         enable_depth=bool(raw_s1.get("enable_depth", True)),
         enable_detector=bool(raw_s1.get("enable_detector", True)),
         depth_model_id=str(raw_s1.get("depth_model_id", "depth-anything/Depth-Anything-V2-Small-hf")),
@@ -402,6 +415,8 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         vram_min_free_gb=float(raw_s1.get("vram_min_free_gb", 1.5)),
         grounding_backend=str(raw_s1.get("grounding_backend", "volcengine_ui_tars")),
         grounding_model=str(raw_s1.get("grounding_model", "doubao-1-5-ui-tars-250328")),
+        policy_mode=str(raw_s1.get("policy_mode", "heuristic")),
+        wm_policy_weights=str(raw_s1.get("wm_policy_weights", "")),
     )
 
     raw_s2 = data.get("s2", {})
@@ -422,6 +437,8 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     )
 
     raw_fw = data.get("flywheel", {})
+    raw_s2_sz = raw_fw.get("s2_frame_size", [640, 360])
+    s2_frame_size = (int(raw_s2_sz[0]), int(raw_s2_sz[1]))
     flywheel = FlywheelConfig(
         enabled=bool(raw_fw.get("enabled", True)),
         output_dir=str(raw_fw.get("output_dir", "logs/flywheel")),
@@ -429,6 +446,10 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         clip_cooldown_sec=float(raw_fw.get("clip_cooldown_sec", 4.0)),
         low_conf_min=float(raw_fw.get("low_conf_min", 0.25)),
         low_conf_max=float(raw_fw.get("low_conf_max", 0.55)),
+        s2_frame_size=s2_frame_size,
+        s2_jpeg_quality=int(raw_fw.get("s2_jpeg_quality", 75)),
+        simulate_low_graphics=bool(raw_fw.get("simulate_low_graphics", False)),
+        low_graphics_render_scale=float(raw_fw.get("low_graphics_render_scale", 0.72)),
     )
 
     raw_bgi = data.get("bgi_bridge", {})
@@ -436,6 +457,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         enabled=bool(raw_bgi.get("enabled", False)),
         host=str(raw_bgi.get("host", "127.0.0.1")),
         port=int(raw_bgi.get("port", 18765)),
+        routes_dir=str(raw_bgi.get("routes_dir", "")),
     )
 
     env_backend = os.getenv("KIDOU_BACKEND", "").strip()

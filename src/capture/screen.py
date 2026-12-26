@@ -10,7 +10,10 @@ from dataclasses import dataclass
 from typing import Sequence
 
 import cv2
-import mss
+try:
+    import mss  # type: ignore
+except ImportError:  # pragma: no cover - optional in minimal test envs
+    mss = None  # type: ignore[assignment]
 import numpy as np
 
 from src.config import GameConfig
@@ -157,6 +160,8 @@ def focus_game_window(window_titles: Sequence[str]) -> bool:
 
 def get_primary_monitor_rect() -> WindowRect:
     """Return primary monitor bounds as a fallback WindowRect."""
+    if mss is None:
+        raise RuntimeError("mss package is required for MSS screen capture")
     with mss.mss() as sct:
         mon = sct.monitors[1]
         return WindowRect(
@@ -273,6 +278,8 @@ class ScreenCapturer:
                 pass
 
         # Reliable fallback via MSS (handles static frames & multi-monitor negatives)
+        if mss is None:
+            raise RuntimeError("mss package is required for MSS screen capture")
         with mss.mss() as sct:
             mon = {
                 "left": rect.left,

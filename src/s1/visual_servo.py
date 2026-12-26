@@ -36,18 +36,26 @@ class VisualServo:
         grounder: Any | None = None,
         cliff_threshold: float = 0.28,
         obstacle_threshold: float = 0.36,
+        wm_policy: Any | None = None,
     ) -> None:
         self.combat_stepper = combat_stepper
         self.ocr = ocr or PickupOCR(enabled=False)
         self.grounder = grounder
         self.cliff_threshold = float(cliff_threshold)
         self.obstacle_threshold = float(obstacle_threshold)
+        self.wm_policy = wm_policy
         self._last_approach_ts: float = -1e9
         self._close_without_prompt_count: int = 0
         self._nav_stuck_ticks: int = 0
         self._loot_tick: int = 0
         self._last_valid_heading_deg: float | None = None
         self._last_valid_heading_ts: float = -1e9
+        self._glide_token: tuple[int, float] | None = None
+        self._glide_launch_ts: float | None = None
+        self._glide_space_attempts: int = 0
+        self._glide_last_space_ts: float = -1e9
+        self._airborne_fall_ticks: int = 0
+        self._last_passive_glide_ts: float = -1e9
 
     def _find_target_box(self, state: WorldState, target: str) -> DetectionBox | None:
         if not state.detections:
@@ -95,6 +103,151 @@ class VisualServo:
             return None, triggers
 
         op = subgoal.op.upper()
+
+        # Passive anti-fall spinal reflex outside GLIDE / COMBAT / UI_CLICK.
+        if (
+            op not in ("GLIDE", "COMBAT", "UI_CLICK")
+            and state.depth_sectors is not None
+            and state.depth_sectors[3] < 0.12
+            and state.depth_sectors[1] > 0.65
+            and not state.gliding
+        ):
+            self._airborne_fall_ticks += 1
+            if self._airborne_fall_ticks >= 2 and (now - self._last_passive_glide_ts) >= 0.6:
+                self._airborne_fall_ticks = 0
+                self._last_passive_glide_ts = now
+                triggers.append("STUCK_OR_FALL")
+                return (
+                    MotionIntent(
+                        epoch_id=state.epoch_id,
+                        base_frame_ts=now,
+                        source="safety",
+                        ttl_sec=0.45,
+                        move_y=0.4,
+                        tap_keys=("space",),
+                    ),
+                    triggers,
+                )
+        else:
+            self._airborne_fall_ticks = 0
+
+        if op == "GLIDE":
+            g_token = (subgoal.epoch_id, subgoal.created_ts)
+            if g_token != self._glide_token:
+                self._glide_token = g_token
+                self._glide_launch_ts = None
+                self._glide_space_attempts = 0
+                self._glide_last_space_ts = -1e9
+
+            if state.heading_deg is not None:
+                self._last_valid_heading_deg = float(state.heading_deg)
+                self._last_valid_heading_ts = now
+            heading = (
+                float(state.heading_deg)
+                if state.heading_deg is not None
+                else (
+                    self._last_valid_heading_deg
+                    if self._last_valid_heading_deg is not None and (now - self._last_valid_heading_ts) <= 0.6
+                    else None
+                )
+            )
+            target_bearing = subgoal.args.get("bearing")
+            if target_bearing is None:
+                target_bearing = state.marker_angle_deg
+            yaw_rate = 0.0
+            err = 0.0
+            if target_bearing is not None and heading is not None:
+                err = shortest_angle_diff(heading, float(target_bearing))
+                if abs(err) > 5.0:
+                    yaw_rate = max(-150.0, min(150.0, err * 2.2))
+
+            # Phase 1: Align heading before stepping off cliff
+            if self._glide_launch_ts is None and target_bearing is not None and heading is not None and abs(err) > 12.0:
+                return (
+                    MotionIntent(
+                        epoch_id=state.epoch_id,
+                        base_frame_ts=now,
+                        source="s1",
+                        ttl_sec=0.4,
+                        move_y=0.25,
+                        sprint=False,
+                        yaw_rate_dps=yaw_rate,
+                    ),
+                    triggers,
+                )
+
+            # Phase 2: Intentionally lift cliff brake, sprint forward, and jump off
+            if self._glide_launch_ts is None:
+                self._glide_launch_ts = now
+                return (
+                    MotionIntent(
+                        epoch_id=state.epoch_id,
+                        base_frame_ts=now,
+                        source="s1",
+                        ttl_sec=0.45,
+                        move_y=1.0,
+                        sprint=True,
+                        jump=True,
+                        yaw_rate_dps=yaw_rate,
+                    ),
+                    triggers,
+                )
+
+            elapsed = now - self._glide_launch_ts
+
+            # Phase 5: Safe landing protection (low stamina cancel or near-ground plunge attack)
+            if state.stamina_low:
+                return (
+                    MotionIntent(
+                        epoch_id=state.epoch_id,
+                        base_frame_ts=now,
+                        source="safety",
+                        ttl_sec=0.4,
+                        move_y=0.5,
+                        tap_keys=("x",),
+                    ),
+                    triggers,
+                )
+            if elapsed >= 0.8 and state.depth_sectors is not None and state.depth_sectors[3] >= 0.78:
+                return (
+                    MotionIntent(
+                        epoch_id=state.epoch_id,
+                        base_frame_ts=now,
+                        source="combat",
+                        ttl_sec=0.35,
+                        move_y=0.0,
+                        click_norm_xy=(500, 500),
+                        click_button="left",
+                    ),
+                    triggers,
+                )
+
+            # Phase 3: Auto-deploy glider 0.25..1.1s after launch with up to 3 retries
+            taps: tuple[str, ...] = ()
+            if (
+                0.25 <= elapsed <= 1.1
+                and not state.gliding
+                and self._glide_space_attempts < 3
+                and (now - self._glide_last_space_ts) >= 0.25
+            ):
+                taps = ("space",)
+                self._glide_space_attempts += 1
+                self._glide_last_space_ts = now
+
+            # Phase 4: Hold forward + closed-loop heading in mid-air
+            return (
+                MotionIntent(
+                    epoch_id=state.epoch_id,
+                    base_frame_ts=now,
+                    source="s1",
+                    ttl_sec=0.45,
+                    move_y=1.0,
+                    sprint=False,
+                    yaw_rate_dps=yaw_rate,
+                    tap_keys=taps,
+                ),
+                triggers,
+            )
 
         if op == "COMBAT":
             if state.party_dead_count >= 2:
@@ -252,6 +405,13 @@ class VisualServo:
                     ),
                     triggers,
                 )
+
+            # Optional SuperMimic-style local world-model policy with OOD variance fallback
+            if self.wm_policy is not None:
+                wm_intent = self.wm_policy.predict(state, subgoal, now_mono=now)
+                if wm_intent is not None:
+                    return wm_intent, triggers
+                triggers.append("WM_OOD")
 
             yaw_rate = 0.0
             move_y = 1.0
